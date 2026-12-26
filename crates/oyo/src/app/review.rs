@@ -308,12 +308,55 @@ fn remap_review_editor(editor: &mut ReviewEditorState, ids: &BTreeMap<u64, u64>,
     }
 }
 
+fn publication_resolution_pending(provider: &ReviewProviderComment, resolved: bool) -> bool {
+    match provider.thread_resolved {
+        Some(remote) => remote != resolved,
+        // A newly posted inline root starts unresolved. GitHub only supplies
+        // its thread state on pull, so keep a local resolve pending until then.
+        None if provider.api_kind == "review" && provider.in_reply_to_id.is_none() => resolved,
+        None => provider.resolved_dirty,
+    }
+}
+
+pub(crate) fn merge_review_comment_receipt(
+    current: &mut ReviewComment,
+    submitted: &ReviewComment,
+    mut provider: ReviewProviderComment,
+) -> bool {
+    if submitted
+        .provider
+        .as_ref()
+        .is_none_or(|provider| provider.comment_id.is_empty())
+        && current
+            .provider
+            .as_ref()
+            .is_some_and(|provider| !provider.comment_id.is_empty())
+    {
+        return false;
+    }
+    if current.deleted {
+        provider.sync_state = "deleted".to_owned();
+    } else if current.body != submitted.body {
+        provider.sync_state = "dirty".to_owned();
+    }
+    provider.resolved_dirty = publication_resolution_pending(&provider, current.resolved);
+    if provider.sync_state == "clean" {
+        current.pending_snapshot = None;
+    }
+    current.provider = Some(provider);
+    true
+}
+
 /// Keeps what another process stored in the fields this session did not change.
 fn keep_concurrent_edits(
     comment: &mut ReviewComment,
     base: &ReviewComment,
     stored: &ReviewComment,
 ) -> bool {
+    let assigned_key = base.local_key.is_empty() && !stored.local_key.is_empty();
+    if assigned_key {
+        comment.local_key.clone_from(&stored.local_key);
+    }
     let body = comment.body == base.body && stored.body != base.body && !comment.deleted;
     let resolved = comment.resolved == base.resolved && stored.resolved != base.resolved;
     if body {
@@ -336,9 +379,14 @@ fn keep_concurrent_edits(
             provider.resolved_dirty = stored.resolved_dirty;
         }
     }
-    if let (true, Some(provider), None) = (body, &mut comment.provider, &stored.provider) {
-        // Only the old body was published.
-        provider.sync_state = "dirty".to_string();
+    if let (Some(provider), None) = (&mut comment.provider, &stored.provider) {
+        if body {
+            // Only the old body was published.
+            provider.sync_state = "dirty".to_string();
+        }
+        if resolved {
+            provider.resolved_dirty = publication_resolution_pending(provider, comment.resolved);
+        }
     }
     let link = |comment: &ReviewComment| {
         comment
@@ -354,15 +402,13 @@ fn keep_concurrent_edits(
         } else if comment.body != stored.body {
             provider.sync_state = "dirty".to_string();
         }
-        provider.resolved_dirty = provider
-            .thread_resolved
-            .is_some_and(|remote| remote != comment.resolved);
+        provider.resolved_dirty = publication_resolution_pending(&provider, comment.resolved);
         comment.provider = Some(provider);
     }
     if body || resolved {
         comment.updated_at = comment.updated_at.max(stored.updated_at);
     }
-    body || resolved || linked
+    body || resolved || linked || assigned_key
 }
 
 /// Reads a stored comment, or `None` when this version cannot decode it, for
@@ -6620,7 +6666,10 @@ impl App {
             .is_some_and(|provider| {
                 provider.comment_id.is_empty() && provider.in_reply_to_id.is_some()
             });
-        if pending_reply && self.review_live_diff().remote_snapshot.is_none() {
+        if pending_reply
+            && self.review_db_path.is_none()
+            && self.review_live_diff().remote_snapshot.is_none()
+        {
             self.review_comments.remove(idx);
             return;
         }
@@ -9099,10 +9148,58 @@ impl App {
         comments
     }
 
+    // A pull can start before another session saves and publishes a draft.
+    // Bring only missing receipt owners into the session and its edit baseline.
+    pub(crate) fn load_missing_receipt_drafts(
+        &mut self,
+        path: &Path,
+        receipts: &[(ReviewComment, ReviewProviderComment)],
+    ) -> anyhow::Result<()> {
+        let mut missing = receipts
+            .iter()
+            .map(|(draft, _)| draft.local_key.as_str())
+            .filter(|key| !key.is_empty())
+            .collect::<FxHashSet<_>>();
+        for comment in self
+            .review_comments
+            .iter()
+            .chain(&self.review_session_baseline)
+        {
+            missing.remove(comment.local_key.as_str());
+        }
+        if missing.is_empty() || !path.try_exists()? {
+            return Ok(());
+        }
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let drafts = stored_review_comments(&conn, self.review_db_key())?
+            .into_iter()
+            .filter_map(|(_, saved)| saved)
+            .filter(|saved| missing.contains(saved.local_key.as_str()))
+            .collect::<Vec<_>>();
+        if drafts.is_empty() {
+            return Ok(());
+        }
+        let ids = drafts.iter().map(|c| c.id).collect::<FxHashSet<_>>();
+        anyhow::ensure!(
+            !self.review_snapshot_pending
+                && !self
+                    .review_comments
+                    .iter()
+                    .chain(&self.review_session_baseline)
+                    .any(|c| ids.contains(&c.id)),
+            "Review comments changed concurrently. Reload the review and try again."
+        );
+        self.review_session_baseline.extend_from_slice(&drafts);
+        self.review_comments.extend(drafts);
+        self.review_next_comment_id = self.next_review_comment_id();
+        self.touch_review_state();
+        Ok(())
+    }
+
     pub(crate) fn apply_review_comment_receipt(
         &mut self,
         submitted: &ReviewComment,
-        mut provider: ReviewProviderComment,
+        provider: ReviewProviderComment,
     ) -> bool {
         let Some(index) = self
             .review_comments
@@ -9112,32 +9209,11 @@ impl App {
             return false;
         };
         let current = &mut self.review_comments[index];
-        if submitted
-            .provider
-            .as_ref()
-            .is_none_or(|provider| provider.comment_id.is_empty())
-            && current
-                .provider
-                .as_ref()
-                .is_some_and(|provider| !provider.comment_id.is_empty())
-        {
+        if !merge_review_comment_receipt(current, submitted, provider) {
             return false;
         }
         if submitted.deleted && current.deleted {
             self.review_comments.remove(index);
-        } else {
-            if current.deleted {
-                provider.sync_state = "deleted".to_owned();
-            } else if current.body != submitted.body {
-                provider.sync_state = "dirty".to_owned();
-            }
-            provider.resolved_dirty = provider
-                .thread_resolved
-                .is_some_and(|remote| remote != current.resolved);
-            if provider.sync_state == "clean" {
-                current.pending_snapshot = None;
-            }
-            current.provider = Some(provider);
         }
         self.touch_review_state();
         self.persist_review_session();
@@ -9778,7 +9854,7 @@ impl App {
         }
     }
 
-    fn review_db_key(&self) -> &str {
+    pub(crate) fn review_db_key(&self) -> &str {
         if self.review_storage_key.is_empty() {
             &self.review_diff_fingerprint
         } else {
@@ -10380,6 +10456,18 @@ mod tests {
             created_at: 1,
             updated_at: 1,
         }
+    }
+
+    #[test]
+    fn concurrent_root_resolution_survives_publication_save() {
+        let base = line_comment();
+        let mut published = base.clone();
+        published.provider = Some(provider_link("clean"));
+        let mut saved = base.clone();
+        saved.resolved = true;
+        assert!(keep_concurrent_edits(&mut published, &base, &saved));
+        assert!(published.resolved);
+        assert!(published.provider.unwrap().resolved_dirty);
     }
 
     #[test]
@@ -12736,7 +12824,7 @@ mod tests {
             .execute("UPDATE comments SET comment_json = '{' WHERE id = 1", [])
             .unwrap();
         let key = &app.review_comments[1].local_key;
-        let draft = crate::remote_sync::saved_draft(&database, key).unwrap();
+        let draft = crate::remote_sync::saved_draft(&database, key, app.review_db_key()).unwrap();
         assert_eq!(draft.unwrap().body, "draft");
         let _ = std::fs::remove_dir_all(base);
     }
@@ -13035,6 +13123,45 @@ mod tests {
             .review_comments_for_sync()
             .iter()
             .all(|comment| comment.id != reply_id));
+    }
+
+    #[test]
+    fn deleted_traditional_reply_can_recover_its_publication_receipt() {
+        let base = temp_path("recover-deleted-reply");
+        let mut app = persistent_test_app(&base);
+        app.enable_review_mode();
+        let parent_id = add_line_comment(&mut app, "parent");
+        let parent = app.review_comments[0].clone();
+        let mut parent_provider = provider_link("clean");
+        parent_provider.thread_id = Some("thread-1".to_string());
+        parent_provider.thread_resolved = Some(false);
+        assert!(app.apply_review_comment_receipt(&parent, parent_provider));
+        let reply_id = app
+            .add_review_reply_from_cli(parent_id, "removed while publishing".to_string())
+            .unwrap();
+        let submitted = app.review_comments[1].clone();
+
+        let mut external = persistent_test_app(&base);
+        external.load_review_mode();
+        assert!(external.remove_review_comment_from_cli(reply_id).unwrap());
+
+        let mut reopened = persistent_test_app(&base);
+        reopened.load_review_mode();
+        let mut receipt = provider_link("clean");
+        receipt.comment_id = "11".to_string();
+        crate::remote_sync::complete_reply_metadata(&submitted, &mut receipt);
+        assert!(reopened.apply_review_comment_receipt(&submitted, receipt));
+        let deleted = reopened
+            .review_comments_for_sync()
+            .into_iter()
+            .find(|comment| comment.id == reply_id)
+            .unwrap();
+        assert!(deleted.deleted);
+        let link = deleted.provider.unwrap();
+        assert_eq!(link.comment_id, "11");
+        assert_eq!(link.thread_id.as_deref(), Some("thread-1"));
+        assert_eq!(link.sync_state, "deleted");
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use crate::{
     provider_adapter, provider_pr, provider_whoami, App, ProviderPr, ReviewComment,
-    ReviewProviderComment, ReviewProviderPushOps, ReviewRemote, ReviewSyncAction, ReviewSyncWorker,
-    ReviewSyncWorkerResult,
+    ReviewProviderComment, ReviewProviderPushOps, ReviewPushChange, ReviewPushOutcome,
+    ReviewRemote, ReviewSyncAction, ReviewSyncWorker, ReviewSyncWorkerResult,
 };
 use anyhow::{anyhow, bail, Result};
 use serde_json::Value;
@@ -30,7 +30,7 @@ impl std::error::Error for WriteFailure {}
 pub(crate) struct RemoteReviewContext {
     snapshot: Value,
     target: crate::remote::RemoteTarget,
-    journal: Option<std::path::PathBuf>,
+    journal: Option<PublicationJournal>,
     generation: u64,
 }
 
@@ -64,10 +64,7 @@ impl RemoteReviewContext {
         if !matches!(target.kind, crate::remote::RemoteTargetKind::Review(_)) {
             bail!("Provider sync requires a review URL. Commit and comparison URLs have no review identity.");
         }
-        let journal = app
-            .review_paths()
-            .db_file
-            .map(|path| path.with_file_name("provider-sync.db"));
+        let journal = PublicationJournal::from_app(app);
         Ok(Self {
             snapshot,
             target,
@@ -82,29 +79,8 @@ impl RemoteReviewContext {
     }
 
     pub(crate) fn recover_receipts(&self, app: &mut App) -> Result<()> {
-        let Some(path) = self.journal.as_ref().filter(|path| path.exists()) else {
-            return Ok(());
-        };
-        let conn = rusqlite::Connection::open(path)?;
-        let mut stmt = conn.prepare(
-            "SELECT operation_key, submitted, receipt FROM mutations WHERE receipt IS NOT NULL",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (key, submitted, receipt) = row?;
-            let key: Value = serde_json::from_str(&key)?;
-            if key[0].as_str() != Some(self.target.canonical_url().as_str()) {
-                continue;
-            }
-            let submitted = serde_json::from_str(&submitted)?;
-            let provider = serde_json::from_str(&receipt)?;
-            app.apply_review_comment_receipt(&submitted, provider);
+        if let Some(journal) = &self.journal {
+            journal.recover_for_app(app, &self.target.canonical_url())?;
         }
         Ok(())
     }
@@ -196,57 +172,315 @@ impl RemoteReviewContext {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct PublicationJournal {
+    review_db: std::path::PathBuf,
+    review_key: String,
+}
+
+impl PublicationJournal {
+    pub(crate) fn from_app(app: &App) -> Option<Self> {
+        Some(Self {
+            review_db: app.review_paths().db_file?,
+            review_key: app.review_db_key().to_owned(),
+        })
+    }
+
+    fn recover_for_app(&self, app: &mut App, destination: &str) -> Result<()> {
+        for (submitted, provider) in self.receipts(destination)? {
+            app.apply_review_comment_receipt(&submitted, provider);
+        }
+        Ok(())
+    }
+
+    fn saved_comment(&self, local_key: &str) -> Result<Option<ReviewComment>> {
+        let conn = rusqlite::Connection::open_with_flags(
+            &self.review_db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        Ok(saved_draft(&conn, local_key, &self.review_key)?)
+    }
+
+    fn pending_state_matches(&self, draft: &ReviewComment) -> Result<bool> {
+        Ok(self.saved_comment(&draft.local_key)?.is_some_and(|saved| {
+            saved.body == draft.body
+                && saved.deleted == draft.deleted
+                && saved.resolved == draft.resolved
+                && saved.pending_snapshot == draft.pending_snapshot
+                && saved.resolution_snapshot == draft.resolution_snapshot
+        }))
+    }
+
+    fn lock(&self, destination: &str, import: bool) -> Result<std::fs::File> {
+        let path = self.review_db.with_file_name(format!(
+            "provider-sync-{}.lock",
+            crate::review_hash(destination)
+        ));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        let result = if import {
+            file.try_lock()
+        } else {
+            file.try_lock_shared()
+        };
+        match result {
+            Ok(()) => Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                bail!("A push or pull is still running for this review. Try again after it completes.")
+            }
+            Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    fn path(&self) -> std::path::PathBuf {
+        self.review_db.with_file_name("provider-sync.db")
+    }
+
+    fn receipts(&self, destination: &str) -> Result<Vec<(ReviewComment, ReviewProviderComment)>> {
+        let path = self.path();
+        if !path.try_exists()? {
+            return Ok(Vec::new());
+        }
+        let conn = Self::open(path)?;
+        let mut stmt = conn.prepare(
+            "SELECT operation_key, submitted, receipt FROM mutations WHERE receipt IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut receipts = Vec::new();
+        for row in rows {
+            let (key, submitted, receipt) = row?;
+            let key: Value = serde_json::from_str(&key)?;
+            if key[0].as_str() != Some(destination) {
+                continue;
+            }
+            let submitted = serde_json::from_str(&submitted)?;
+            let mut provider = serde_json::from_str(&receipt)?;
+            complete_reply_metadata(&submitted, &mut provider);
+            receipts.push((submitted, provider));
+        }
+        Ok(receipts)
+    }
+
+    fn open(path: std::path::PathBuf) -> Result<rusqlite::Connection> {
+        let conn = rusqlite::Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS mutations (operation_key TEXT PRIMARY KEY, submitted TEXT NOT NULL, receipt TEXT);",
+        )?;
+        Ok(conn)
+    }
+}
+
+pub(crate) fn prepare_provider_import(
+    app: &mut App,
+    pr: &ProviderPr,
+) -> Result<Option<std::fs::File>> {
+    let Some(journal) = PublicationJournal::from_app(app) else {
+        return Ok(None);
+    };
+    let destination = if app.is_remote_session() {
+        RemoteReviewContext::from_app(app)?.target.canonical_url()
+    } else {
+        traditional_destination(pr)
+    };
+    // A provider can expose the new comment before its POST returns a receipt.
+    // Keep publication out of the replay and import window for this destination.
+    let guard = journal.lock(&destination, true)?;
+    let receipts = journal.receipts(&destination)?;
+    app.load_missing_receipt_drafts(&journal.review_db, &receipts)?;
+    for (submitted, provider) in receipts {
+        app.apply_review_comment_receipt(&submitted, provider);
+    }
+    Ok(Some(guard))
+}
+
+pub(crate) fn complete_reply_metadata(
+    submitted: &ReviewComment,
+    provider: &mut ReviewProviderComment,
+) {
+    if let Some(parent) = submitted
+        .provider
+        .as_ref()
+        .filter(|link| link.comment_id.is_empty() && link.in_reply_to_id.is_some())
+    {
+        provider.in_reply_to_id.clone_from(&parent.in_reply_to_id);
+        provider.thread_id.clone_from(&parent.thread_id);
+        provider.thread_resolved = parent.thread_resolved;
+        provider.resolved_dirty = parent.resolved_dirty;
+    }
+}
+
+fn traditional_destination(pr: &ProviderPr) -> String {
+    crate::remote::RemoteTarget {
+        provider: pr.provider,
+        host: pr.host.to_ascii_lowercase(),
+        repo: pr.repo.clone(),
+        kind: crate::remote::RemoteTargetKind::Review(pr.number),
+    }
+    .canonical_url()
+}
+
+pub(crate) fn push_traditional(
+    mut comments: Vec<ReviewComment>,
+    pr: &ProviderPr,
+    user: &crate::ProviderUser,
+    journal: Option<&PublicationJournal>,
+) -> Result<ReviewPushOutcome> {
+    let mut inner = provider_adapter(pr.provider)?.push_ops(pr, user);
+    let Some(journal) = journal else {
+        return crate::push_review_comments_to_provider_with_ops(comments, pr, inner.as_mut());
+    };
+    let destination = traditional_destination(pr);
+    let mut recovered = Vec::new();
+    let mut stale = std::collections::BTreeSet::new();
+    let mut replayed = std::collections::BTreeMap::new();
+    for (submitted, provider) in journal.receipts(&destination)? {
+        let Some(current) = comments
+            .iter_mut()
+            .find(|c| c.local_key == submitted.local_key)
+        else {
+            continue;
+        };
+        let mut merged = current.clone();
+        if !crate::app::review::merge_review_comment_receipt(
+            &mut merged,
+            &submitted,
+            provider.clone(),
+        ) {
+            continue;
+        }
+        let pending_thread = provider.thread_id.as_ref().filter(|_| {
+            !current.deleted
+                && provider.api_kind == "review"
+                && provider
+                    .thread_resolved
+                    .is_some_and(|resolved| resolved != current.resolved)
+        });
+        if current.deleted || current.body != submitted.body || pending_thread.is_some() {
+            if !journal.pending_state_matches(current)? {
+                stale.insert(current.id);
+                continue;
+            }
+            replayed.insert(
+                current.local_key.clone(),
+                ReplayedDraft {
+                    comment: current.clone(),
+                    pending_thread: pending_thread.cloned(),
+                },
+            );
+        }
+        *current = merged;
+        recovered.push(ReviewPushChange {
+            id: current.id,
+            submitted,
+            provider,
+        });
+    }
+    comments.retain(|comment| !stale.contains(&comment.id));
+    let mut ops = JournaledPushOps {
+        inner,
+        journal: Some(journal),
+        destination,
+        reviewed: None,
+        selected: None,
+        replayed,
+    };
+    let mut outcome = crate::push_review_comments_to_provider_with_ops(comments, pr, &mut ops)?;
+    recovered.append(&mut outcome.changes);
+    outcome.changes = recovered;
+    outcome.skipped += stale.len();
+    outcome.warnings.extend(stale.into_iter().map(|id| {
+        format!("Comment {id} changed during this push. Reload the review and push again to recover it.")
+    }));
+    Ok(outcome)
+}
+
 /// Skips rows that this version cannot decode: they must not block other comments.
 pub(crate) fn saved_draft(
     review_db: &rusqlite::Connection,
     local_key: &str,
+    review_key: &str,
 ) -> rusqlite::Result<Option<ReviewComment>> {
     let drafts = review_db
         .prepare(
             "SELECT comment_json FROM comments WHERE CASE WHEN json_valid(comment_json)
-             THEN json_extract(comment_json, '$.localKey') END = ?1",
+             THEN json_extract(comment_json, '$.localKey') END = ?1
+             ORDER BY review_key = ?2 DESC, updated_at DESC",
         )?
-        .query_map([local_key], |row| {
+        .query_map([local_key, review_key], |row| {
             Ok(crate::app::review::decode_stored_comment(row.get_ref(0)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(drafts.into_iter().flatten().next())
 }
 
-struct ReviewedPushOps<'a> {
-    inner: Box<dyn ReviewProviderPushOps + 'a>,
-    context: &'a RemoteReviewContext,
-    canceled: &'a AtomicBool,
-    selected: Option<ReviewComment>,
+struct ReplayedDraft {
+    comment: ReviewComment,
+    pending_thread: Option<String>,
 }
 
-impl ReviewedPushOps<'_> {
+struct JournaledPushOps<'a> {
+    inner: Box<dyn ReviewProviderPushOps + 'a>,
+    journal: Option<&'a PublicationJournal>,
+    destination: String,
+    reviewed: Option<(&'a RemoteReviewContext, &'a AtomicBool)>,
+    selected: Option<ReviewComment>,
+    replayed: std::collections::BTreeMap<String, ReplayedDraft>,
+}
+
+impl JournaledPushOps<'_> {
+    fn verify_revision(&self) -> Result<()> {
+        if let Some((context, canceled)) = self.reviewed {
+            context.verify_revision(canceled)?;
+        }
+        Ok(())
+    }
+
+    fn verify_replayed_draft(&self, draft: &ReplayedDraft) -> Result<()> {
+        let journal = self
+            .journal
+            .ok_or_else(|| anyhow!("Publishing requires persistent review storage"))?;
+        if !journal.pending_state_matches(&draft.comment)? {
+            bail!("Comment {} changed during this push. Reload the review and push again to recover it.", draft.comment.id);
+        }
+        Ok(())
+    }
+
+    fn verify_selected_replay(&self) -> Result<()> {
+        if let Some(draft) = self
+            .selected
+            .as_ref()
+            .and_then(|comment| self.replayed.get(&comment.local_key))
+        {
+            self.verify_replayed_draft(draft)?;
+        }
+        Ok(())
+    }
+
     fn mutate(
         &mut self,
         operation: &str,
         execute: impl FnOnce(&mut dyn ReviewProviderPushOps) -> Result<ReviewProviderComment>,
     ) -> Result<ReviewProviderComment> {
-        self.context.verify_revision(self.canceled)?;
+        self.verify_revision()?;
         let comment = self
             .selected
             .as_ref()
             .ok_or_else(|| anyhow!("Missing pending operation"))?;
-        let path = self
-            .context
+        let journal = self
             .journal
-            .as_ref()
             .ok_or_else(|| anyhow!("Publishing requires persistent review storage"))?;
-        let conn = rusqlite::Connection::open(path)?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS mutations (operation_key TEXT PRIMARY KEY, submitted TEXT NOT NULL, receipt TEXT);",
-        )?;
-        let create = matches!(operation, "create" | "reply");
-        let key = serde_json::to_string(&(
-            self.context.target.canonical_url(),
-            &comment.local_key,
-            operation,
-        ))?;
+        let conn = PublicationJournal::open(journal.path())?;
+        let key = serde_json::to_string(&(&self.destination, &comment.local_key, operation))?;
         use rusqlite::OptionalExtension;
         let receipt: Option<(String, Option<String>)> = conn
             .query_row(
@@ -258,22 +492,16 @@ impl ReviewedPushOps<'_> {
         if let Some((submitted, receipt)) = receipt {
             return match receipt {
                 Some(receipt) => {
-                    let provider = serde_json::from_str(&receipt)?;
                     let submitted: ReviewComment = serde_json::from_str(&submitted)?;
-                    if submitted.body == comment.body {
-                        Ok(provider)
-                    } else {
-                        self.inner.update(&provider, &comment.body)
+                    if submitted.body != comment.body {
+                        bail!("The published draft for comment {} changed during this push. Reload the review and push again to recover it.", comment.id);
                     }
+                    Ok(serde_json::from_str(&receipt)?)
                 },
                 None => Err(anyhow!("Comment {} has an uncertain publication outcome. Pull and inspect the provider before retrying; automatic reposting is blocked to prevent duplicates.", comment.id)),
             };
         }
-        let review_db = rusqlite::Connection::open_with_flags(
-            path.with_file_name("review.db"),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
-        let saved = saved_draft(&review_db, &comment.local_key)?
+        let saved = journal.saved_comment(&comment.local_key)?
             .ok_or_else(|| anyhow!("Draft identity was not saved. Check review storage and save the draft before pushing."))?;
         if saved.deleted
             || saved.body != comment.body
@@ -281,12 +509,18 @@ impl ReviewedPushOps<'_> {
         {
             bail!("The saved draft changed during publication. Check the draft and push again.");
         }
-        conn.execute(
-            "INSERT INTO mutations (operation_key, submitted, receipt) VALUES (?1, ?2, NULL)",
+        let _publication_guard = journal.lock(&self.destination, false)?;
+        let claimed = conn.execute(
+            "INSERT INTO mutations (operation_key, submitted, receipt) VALUES (?1, ?2, NULL)
+             ON CONFLICT(operation_key) DO NOTHING",
             rusqlite::params![&key, serde_json::to_string(comment)?],
         )?;
+        if claimed == 0 {
+            bail!("Another push claimed comment {}. Check the provider or push again to recover a completed publication.", comment.id);
+        }
         match execute(self.inner.as_mut()) {
-            Ok(provider) => {
+            Ok(mut provider) => {
+                complete_reply_metadata(comment, &mut provider);
                 conn.execute(
                     "UPDATE mutations SET receipt = ?2 WHERE operation_key = ?1",
                     rusqlite::params![key, serde_json::to_string(&provider)?],
@@ -294,22 +528,12 @@ impl ReviewedPushOps<'_> {
                 Ok(provider)
             }
             Err(error) => {
-                let message = error.to_string();
-                let explicit_rejection = [
-                    "HTTP 400", "HTTP 401", "HTTP 403", "HTTP 404", "HTTP 409", "HTTP 422",
-                    "HTTP 429",
-                ]
-                .iter()
-                .any(|status| {
-                    message.contains(status)
-                        || message.contains(&format!("returned error: {}", &status[5..]))
-                });
                 let retry_safe = match error.downcast_ref::<WriteFailure>() {
                     Some(WriteFailure::NotAttempted(_)) => true,
                     Some(WriteFailure::MayHaveSucceeded(_)) => false,
-                    None => explicit_rejection,
+                    None => confirmed_rejection(&error),
                 };
-                if retry_safe || !create {
+                if retry_safe {
                     conn.execute("DELETE FROM mutations WHERE operation_key = ?1", [&key])?;
                 }
                 Err(error)
@@ -318,7 +542,19 @@ impl ReviewedPushOps<'_> {
     }
 }
 
-impl ReviewProviderPushOps for ReviewedPushOps<'_> {
+fn confirmed_rejection(error: &anyhow::Error) -> bool {
+    let message = error.to_string();
+    let Some(diagnostic) = message.strip_prefix("Remote request failed: ") else {
+        return false;
+    };
+    [400, 401, 403, 404, 409, 422, 429].iter().any(|status| {
+        diagnostic == format!("HTTP {status}")
+            || diagnostic.ends_with(&format!("(HTTP {status})"))
+            || diagnostic == format!("curl: (22) The requested URL returned error: {status}")
+    })
+}
+
+impl ReviewProviderPushOps for JournaledPushOps<'_> {
     fn select_comment(&mut self, comment: &ReviewComment) {
         self.selected = Some(comment.clone());
     }
@@ -340,15 +576,24 @@ impl ReviewProviderPushOps for ReviewedPushOps<'_> {
         provider: &ReviewProviderComment,
         body: &str,
     ) -> Result<ReviewProviderComment> {
-        self.context.verify_revision(self.canceled)?;
+        self.verify_revision()?;
+        self.verify_selected_replay()?;
         self.inner.update(provider, body)
     }
     fn delete(&mut self, provider: &ReviewProviderComment) -> Result<()> {
-        self.context.verify_revision(self.canceled)?;
+        self.verify_revision()?;
+        self.verify_selected_replay()?;
         self.inner.delete(provider)
     }
     fn set_thread_resolved(&mut self, thread_id: &str, resolved: bool) -> Result<()> {
-        self.context.verify_revision(self.canceled)?;
+        self.verify_revision()?;
+        for draft in self
+            .replayed
+            .values()
+            .filter(|draft| draft.pending_thread.as_deref() == Some(thread_id))
+        {
+            self.verify_replayed_draft(draft)?;
+        }
         self.inner.set_thread_resolved(thread_id, resolved)
     }
 }
@@ -392,11 +637,13 @@ pub(crate) fn spawn(
                 }
                 context.verify_revision(&canceled)?;
                 context.verify_new_comments(&comments)?;
-                let mut ops = ReviewedPushOps {
+                let mut ops = JournaledPushOps {
                     inner: provider_adapter(pr.provider)?.push_ops(&pr, &user),
-                    context: &context,
-                    canceled: &canceled,
+                    journal: context.journal.as_ref(),
+                    destination: context.target.canonical_url(),
+                    reviewed: Some((&context, &canceled)),
                     selected: None,
+                    replayed: Default::default(),
                 };
                 let outcome =
                     crate::push_review_comments_to_provider_with_ops(comments, &pr, &mut ops)?;

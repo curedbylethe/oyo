@@ -5750,6 +5750,7 @@ fn apply_provider_comments_to_app(
     app: &mut App,
     data: ReviewPullRemoteData,
 ) -> Result<ReviewPullStats> {
+    let _publication_guard = remote_sync::prepare_provider_import(app, data.pr())?;
     let mut changed = Vec::new();
     let mut skipped = 0usize;
     match data {
@@ -6013,15 +6014,6 @@ where
     push_review_comments_to_provider_with_ops(comments, pr, &mut ops)
 }
 
-fn push_review_comments_to_provider(
-    comments: Vec<ReviewComment>,
-    pr: &ProviderPr,
-    user: &ProviderUser,
-) -> Result<ReviewPushOutcome> {
-    let mut ops = provider_adapter(pr.provider)?.push_ops(pr, user);
-    push_review_comments_to_provider_with_ops(comments, pr, ops.as_mut())
-}
-
 fn push_review_comments_to_provider_with_ops<O>(
     comments: Vec<ReviewComment>,
     pr: &ProviderPr,
@@ -6201,12 +6193,7 @@ where
         let parent_comment_id = provider.in_reply_to_id.as_deref().unwrap_or_default();
         match ops.create_reply(&provider, body) {
             Ok(mut clean_provider) => {
-                clean_provider
-                    .in_reply_to_id
-                    .clone_from(&provider.in_reply_to_id);
-                clean_provider.thread_id.clone_from(&provider.thread_id);
-                clean_provider.thread_resolved = provider.thread_resolved;
-                clean_provider.resolved_dirty = provider.resolved_dirty;
+                remote_sync::complete_reply_metadata(&comment, &mut clean_provider);
                 changes.push(ReviewPushChange {
                     submitted: comment.clone(),
                     id,
@@ -6294,7 +6281,12 @@ fn push_app_comments_to_provider(
     user: &ProviderUser,
 ) -> Result<ReviewPushStats> {
     app.canonicalize_review_provider_repo(pr.provider.id(), pr.number, &pr.repo);
-    let outcome = push_review_comments_to_provider(app.review_comments_for_sync(), pr, user)?;
+    let outcome = remote_sync::push_traditional(
+        app.review_comments_for_sync(),
+        pr,
+        user,
+        remote_sync::PublicationJournal::from_app(app).as_ref(),
+    )?;
     Ok(apply_push_outcome_to_app(app, outcome))
 }
 
@@ -6368,11 +6360,12 @@ fn spawn_review_push_worker(
     pr: ProviderPr,
     user: ProviderUser,
     comments: Vec<ReviewComment>,
+    journal: Option<remote_sync::PublicationJournal>,
 ) -> ReviewSyncWorker {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let result = (|| {
-            let outcome = push_review_comments_to_provider(comments, &pr, &user)?;
+            let outcome = remote_sync::push_traditional(comments, &pr, &user, journal.as_ref())?;
             Ok(ReviewSyncWorkerResult::Push {
                 action,
                 pr: Box::new(pr),
@@ -6394,13 +6387,14 @@ fn spawn_review_push_request_worker(
     target: Option<String>,
     remote: String,
     comments: Vec<ReviewComment>,
+    journal: Option<remote_sync::PublicationJournal>,
 ) -> ReviewSyncWorker {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let result = (|| {
             let (_target, _remote, pr, _revision) = resolve_sync_target_parts(target, remote)?;
             let user = provider_whoami(&pr)?;
-            let outcome = push_review_comments_to_provider(comments, &pr, &user)?;
+            let outcome = remote_sync::push_traditional(comments, &pr, &user, journal.as_ref())?;
             Ok(ReviewSyncWorkerResult::Push {
                 action,
                 pr: Box::new(pr),
@@ -9169,6 +9163,7 @@ fn run_app(terminal: &mut TuiTerminal, app: &mut App, context: RunContext<'_>) -
                                     pr,
                                     user,
                                     app.review_comments_for_sync(),
+                                    remote_sync::PublicationJournal::from_app(app),
                                 )
                             });
                         }
@@ -9307,6 +9302,7 @@ fn run_app(terminal: &mut TuiTerminal, app: &mut App, context: RunContext<'_>) -
                             target,
                             remote,
                             app.review_comments_for_sync(),
+                            remote_sync::PublicationJournal::from_app(app),
                         ),
                         ReviewSyncAction::Pull | ReviewSyncAction::Sync => {
                             spawn_review_pull_worker(request.action, target, remote)
