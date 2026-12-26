@@ -5769,16 +5769,11 @@ fn apply_provider_comments_to_app(
             reviews,
             conversation_users,
         } => {
-            if let Err(error) =
-                app.canonicalize_review_provider_repo(pr.provider.id(), pr.number, &pr.repo)
-            {
-                app.notify(ToastEvent::SelectionActionFailed(format!(
-                    "Review has unsaved changes: {error:#}"
-                )));
-            }
+            app.canonicalize_review_provider_repo(pr.provider.id(), pr.number, &pr.repo)
+                .context("Save canonical review repository before pulling")?;
             for comment in provider_comments {
                 match github_comment_to_review_comment(app, &pr, &user.login, comment) {
-                    Ok(comment) => changed.push(app.upsert_provider_review_comment(comment)),
+                    Ok(comment) => changed.push(app.upsert_provider_review_comment(comment)?),
                     Err(_) => skipped += 1,
                 }
             }
@@ -5788,14 +5783,14 @@ fn apply_provider_comments_to_app(
                     continue;
                 }
                 match github_issue_comment_to_review_comment(app, &pr, &user.login, comment) {
-                    Ok(comment) => changed.push(app.upsert_provider_review_comment(comment)),
+                    Ok(comment) => changed.push(app.upsert_provider_review_comment(comment)?),
                     Err(_) => skipped += 1,
                 }
             }
             for review in reviews {
                 match github_review_to_review_comment(app, &pr, review) {
                     Ok(Some(comment)) => {
-                        changed.push(app.upsert_provider_review_comment(comment));
+                        changed.push(app.upsert_provider_review_comment(comment)?);
                     }
                     Ok(None) => {}
                     Err(_) => skipped += 1,
@@ -5812,7 +5807,7 @@ fn apply_provider_comments_to_app(
                     gitlab::discussion_to_review_comments(app, &pr, &user.login, discussion)
                 {
                     match comment {
-                        Ok(comment) => changed.push(app.upsert_provider_review_comment(comment)),
+                        Ok(comment) => changed.push(app.upsert_provider_review_comment(comment)?),
                         Err(_) => skipped += 1,
                     }
                 }
@@ -5826,13 +5821,13 @@ fn apply_provider_comments_to_app(
         } => {
             for comment in forgejo::review_comments_to_oyo(app, &pr, &user.login, review_comments) {
                 match comment {
-                    Ok(comment) => changed.push(app.upsert_provider_review_comment(comment)),
+                    Ok(comment) => changed.push(app.upsert_provider_review_comment(comment)?),
                     Err(_) => skipped += 1,
                 }
             }
             for comment in issue_comments {
                 match forgejo::issue_comment_to_oyo(app, &pr, &user.login, comment) {
-                    Ok(comment) => changed.push(app.upsert_provider_review_comment(comment)),
+                    Ok(comment) => changed.push(app.upsert_provider_review_comment(comment)?),
                     Err(_) => skipped += 1,
                 }
             }
@@ -7584,7 +7579,22 @@ fn handle_review_command(command: &Command, config: &config::Config, args: &Args
             target,
             pr,
             json,
-        }) => handle_review_pull_command(items, target.as_deref(), *pr, *json, config, args),
+        }) => {
+            let result =
+                handle_review_pull_command(items, target.as_deref(), *pr, *json, config, args);
+            if let Err(error) = &result {
+                if *json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": false,
+                            "errors": [format!("{error:#}")],
+                        }))?
+                    );
+                }
+            }
+            result.map_err(|error| anyhow!("{error:#}"))
+        }
         Some(ReviewCommand::Push {
             args: items,
             target,
@@ -9332,7 +9342,7 @@ fn run_app(terminal: &mut TuiTerminal, app: &mut App, context: RunContext<'_>) -
                         Err(error) => {
                             app.set_review_sync_status(None);
                             app.notify(ToastEvent::SelectionActionFailed(format!(
-                                "Pull failed: {error}"
+                                "Pull failed: {error:#}"
                             )));
                         }
                     }
@@ -10863,19 +10873,21 @@ mod tests {
         let mut app = App::new(diff, ViewMode::UnifiedPane, 0, false, None);
         app.set_review_persist_enabled(false);
         app.enable_review_mode();
-        let old_id = app.upsert_provider_review_comment(sync_comment(
-            10,
-            "review",
-            Some("thread"),
-            Some(false),
-            false,
-        ));
+        let old_id = app
+            .upsert_provider_review_comment(sync_comment(
+                10,
+                "review",
+                Some("thread"),
+                Some(false),
+                false,
+            ))
+            .unwrap();
         assert!(app
             .canonicalize_review_provider_repo("github", pr.number, "new-owner/new-repo")
             .unwrap());
         let mut incoming = sync_comment(10, "review", Some("thread"), Some(false), false);
         incoming.provider.as_mut().unwrap().repo = "new-owner/new-repo".to_string();
-        let canonical_id = app.upsert_provider_review_comment(incoming);
+        let canonical_id = app.upsert_provider_review_comment(incoming).unwrap();
         assert_eq!(old_id, canonical_id);
         assert_eq!(app.review_comment_count(), 1);
     }
@@ -11077,12 +11089,14 @@ mod tests {
         assert_eq!(provider.api_kind, "review_submission");
         assert_eq!(provider.sync_state, "clean");
 
-        let first = app.upsert_provider_review_comment(comment);
-        let second = app.upsert_provider_review_comment(
-            github_review_to_review_comment(&app, &test_provider_pr(), review)
-                .unwrap()
-                .unwrap(),
-        );
+        let first = app.upsert_provider_review_comment(comment).unwrap();
+        let second = app
+            .upsert_provider_review_comment(
+                github_review_to_review_comment(&app, &test_provider_pr(), review)
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
         assert_eq!(first, second);
         assert_eq!(app.review_comment_count(), 1);
         assert!(!app.pull_request_comment_can_reply(first));

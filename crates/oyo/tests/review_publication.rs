@@ -113,6 +113,10 @@ case "$*" in
             printf ','
             comment 99 draft
         fi
+        if [ -f expose_sibling ]; then
+            printf ','
+            comment 100 sibling
+        fi
         printf ']\n'
         ;;
     "api repos/owner/repo/"*" --paginate"*) echo '[]' ;;
@@ -784,6 +788,88 @@ fn accepted_delete_keeps_the_tombstone_and_clears_its_pending_state() {
 }
 
 #[test]
+fn pull_save_failure_keeps_committed_siblings_and_retries_without_duplicates() {
+    for target in ["main..feature", "https://github.com/owner/repo/pull/7"] {
+        let review = Review::new();
+        let pull = || review.command(7, &["pull", "-t", target]).output().unwrap();
+        Review::json(pull());
+        let db = Connection::open(review.db_path()).unwrap();
+        db.execute_batch(
+            "UPDATE comments SET comment_json = json_set(comment_json,
+                 '$.body', 'local edit', '$.resolved', json('true'),
+                 '$.provider.syncState', 'dirty', '$.provider.resolvedDirty', json('true'));
+             INSERT INTO comments SELECT review_key, 50, 'unreadable', updated_at FROM comments;
+             CREATE TRIGGER fault BEFORE INSERT ON comments
+             WHEN json_extract(NEW.comment_json, '$.provider.commentId') = '100'
+             BEGIN SELECT RAISE(ABORT, 'sibling save fault'); END;",
+        )
+        .unwrap();
+        fs::write(review.dir.join("expose_post"), "").unwrap();
+        fs::write(review.dir.join("expose_sibling"), "").unwrap();
+
+        let failed = pull();
+        assert!(!failed.status.success(), "{target}: {failed:?}");
+        let failure = Review::push_json(failed);
+        assert!(
+            failure["errors"].to_string().contains("sibling save fault"),
+            "{failure}"
+        );
+        assert!(failure.get("pulled").is_none(), "{failure}");
+
+        let saved = || {
+            db.prepare("SELECT comment_json FROM comments ORDER BY id")
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        let partial = saved();
+        assert_eq!(partial.len(), 3, "{partial:?}");
+        assert!(partial
+            .iter()
+            .any(|row| row.contains(r#""commentId":"99""#)));
+        db.execute_batch("DROP TRIGGER fault;").unwrap();
+        Review::json(pull());
+        Review::json(pull());
+
+        let repaired = saved();
+        assert_eq!(repaired.len(), 4, "{repaired:?}");
+        assert!(repaired.contains(&"unreadable".to_owned()));
+        let mut provider_ids = Vec::new();
+        for row in repaired.iter().filter(|row| *row != "unreadable") {
+            let comment: Value = serde_json::from_str(row).unwrap();
+            let id = comment["provider"]["commentId"].as_str().unwrap();
+            provider_ids.push(id.to_owned());
+            if id == "44" {
+                assert_eq!(comment["body"], "local edit");
+                assert_eq!(comment["resolved"], true);
+                assert_eq!(comment["provider"]["syncState"], "dirty");
+                assert_eq!(comment["provider"]["resolvedDirty"], true);
+            }
+        }
+        provider_ids.sort();
+        assert_eq!(provider_ids, ["100", "44", "99"]);
+
+        db.execute_batch(
+            "CREATE TRIGGER fault BEFORE UPDATE ON reviews
+             BEGIN SELECT RAISE(ABORT, 'metadata save fault'); END;",
+        )
+        .unwrap();
+        let failure = Review::push_json(pull());
+        assert_eq!(failure["ok"], false, "{failure}");
+        assert!(
+            failure["errors"]
+                .to_string()
+                .contains("metadata save fault"),
+            "{failure}"
+        );
+        assert_eq!(saved(), repaired);
+        assert!(review.posts().is_empty());
+    }
+}
+
+#[test]
 fn canonicalization_save_failure_stops_provider_writes() {
     let review = Review::new();
     Review::json(review.command(7, &["pull", "--pr", "7"]).output().unwrap());
@@ -797,6 +883,15 @@ fn canonicalization_save_failure_stops_provider_writes() {
          CREATE TRIGGER fault BEFORE UPDATE ON comments
          BEGIN SELECT RAISE(ABORT, 'canonicalization fault'); END;"
     ).unwrap();
+    let pulled = Review::push_json(review.command(7, &["pull", "--pr", "7"]).output().unwrap());
+    assert_eq!(pulled["ok"], false, "{pulled}");
+    let failure = pulled["errors"].to_string();
+    assert!(
+        failure.contains("Save canonical review repository before pulling"),
+        "{failure}"
+    );
+    assert!(failure.contains("canonicalization fault"), "{failure}");
+
     let pushed = review.push("7");
     assert_eq!(pushed["ok"], false, "{pushed}");
     let failure = pushed["errors"].to_string();
