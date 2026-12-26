@@ -308,12 +308,47 @@ fn remap_review_editor(editor: &mut ReviewEditorState, ids: &BTreeMap<u64, u64>,
     }
 }
 
+pub(crate) fn merge_review_comment_receipt(
+    current: &mut ReviewComment,
+    submitted: &ReviewComment,
+    mut provider: ReviewProviderComment,
+) -> bool {
+    if submitted
+        .provider
+        .as_ref()
+        .is_none_or(|provider| provider.comment_id.is_empty())
+        && current
+            .provider
+            .as_ref()
+            .is_some_and(|provider| !provider.comment_id.is_empty())
+    {
+        return false;
+    }
+    if current.deleted {
+        provider.sync_state = "deleted".to_owned();
+    } else if current.body != submitted.body {
+        provider.sync_state = "dirty".to_owned();
+    }
+    provider.resolved_dirty = provider
+        .thread_resolved
+        .is_some_and(|remote| remote != current.resolved);
+    if provider.sync_state == "clean" {
+        current.pending_snapshot = None;
+    }
+    current.provider = Some(provider);
+    true
+}
+
 /// Keeps what another process stored in the fields this session did not change.
 fn keep_concurrent_edits(
     comment: &mut ReviewComment,
     base: &ReviewComment,
     stored: &ReviewComment,
 ) -> bool {
+    let assigned_key = base.local_key.is_empty() && !stored.local_key.is_empty();
+    if assigned_key {
+        comment.local_key.clone_from(&stored.local_key);
+    }
     let body = comment.body == base.body && stored.body != base.body && !comment.deleted;
     let resolved = comment.resolved == base.resolved && stored.resolved != base.resolved;
     if body {
@@ -362,7 +397,7 @@ fn keep_concurrent_edits(
     if body || resolved {
         comment.updated_at = comment.updated_at.max(stored.updated_at);
     }
-    body || resolved || linked
+    body || resolved || linked || assigned_key
 }
 
 /// Reads a stored comment, or `None` when this version cannot decode it, for
@@ -9102,7 +9137,7 @@ impl App {
     pub(crate) fn apply_review_comment_receipt(
         &mut self,
         submitted: &ReviewComment,
-        mut provider: ReviewProviderComment,
+        provider: ReviewProviderComment,
     ) -> bool {
         let Some(index) = self
             .review_comments
@@ -9112,32 +9147,11 @@ impl App {
             return false;
         };
         let current = &mut self.review_comments[index];
-        if submitted
-            .provider
-            .as_ref()
-            .is_none_or(|provider| provider.comment_id.is_empty())
-            && current
-                .provider
-                .as_ref()
-                .is_some_and(|provider| !provider.comment_id.is_empty())
-        {
+        if !merge_review_comment_receipt(current, submitted, provider) {
             return false;
         }
         if submitted.deleted && current.deleted {
             self.review_comments.remove(index);
-        } else {
-            if current.deleted {
-                provider.sync_state = "deleted".to_owned();
-            } else if current.body != submitted.body {
-                provider.sync_state = "dirty".to_owned();
-            }
-            provider.resolved_dirty = provider
-                .thread_resolved
-                .is_some_and(|remote| remote != current.resolved);
-            if provider.sync_state == "clean" {
-                current.pending_snapshot = None;
-            }
-            current.provider = Some(provider);
         }
         self.touch_review_state();
         self.persist_review_session();
@@ -9778,7 +9792,7 @@ impl App {
         }
     }
 
-    fn review_db_key(&self) -> &str {
+    pub(crate) fn review_db_key(&self) -> &str {
         if self.review_storage_key.is_empty() {
             &self.review_diff_fingerprint
         } else {
@@ -12736,7 +12750,7 @@ mod tests {
             .execute("UPDATE comments SET comment_json = '{' WHERE id = 1", [])
             .unwrap();
         let key = &app.review_comments[1].local_key;
-        let draft = crate::remote_sync::saved_draft(&database, key).unwrap();
+        let draft = crate::remote_sync::saved_draft(&database, key, app.review_db_key()).unwrap();
         assert_eq!(draft.unwrap().body, "draft");
         let _ = std::fs::remove_dir_all(base);
     }
