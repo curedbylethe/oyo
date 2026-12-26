@@ -4213,9 +4213,10 @@ fn review_pr_target_metadata(
     metadata
 }
 
-fn set_review_pr_target_metadata(app: &mut App, pr: &ProviderPr) {
+fn save_review_pr_target_metadata(app: &mut App, pr: &ProviderPr) -> Result<()> {
     let metadata = review_pr_target_metadata(pr, app.review_target_metadata());
-    app.set_review_target_metadata(Some(metadata));
+    app.save_review_target_metadata(metadata)
+        .context("Save review target before importing provider comments")
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -5758,6 +5759,7 @@ fn apply_provider_comments_to_app(
     data: ReviewPullRemoteData,
 ) -> Result<ReviewPullStats> {
     let _publication_guard = remote_sync::prepare_provider_import(app, data.pr())?;
+    save_review_pr_target_metadata(app, data.pr())?;
     let mut changed = Vec::new();
     let mut skipped = 0usize;
     match data {
@@ -9309,7 +9311,6 @@ fn run_app(terminal: &mut TuiTerminal, app: &mut App, context: RunContext<'_>) -
                         user.avatar_url.clone(),
                     );
                     app.set_review_pull_request_target(Some(review_pull_request_target(&pr)));
-                    set_review_pr_target_metadata(app, &pr);
                     match apply_provider_comments_to_app(app, *data) {
                         Ok(pull) if action == ReviewSyncAction::Sync => {
                             review_sync_pull_stats = Some(pull);
@@ -10423,15 +10424,16 @@ mod tests {
         push_review_comments_to_provider_with_ops, render_editor_args, resolve_control_target,
         resolve_view_mode, review_author_from_cli, review_comments_json_value,
         review_pr_target_metadata, review_provider_for_configured_host, review_remote,
-        review_status_json_value, review_target_summary, run_editor_command, saved_pr_revision,
-        set_review_pr_target_metadata, sgr_mouse_fragment_state, should_load_saved_review_fallback,
-        sync_lookup_target_in, sync_pr_number, update_mouse_scroll_block, verify_pr_revision_head,
-        write_editor_snapshot, Args, BlockedMouseScroll, Command, ControlTargetResolution,
-        EditorSide, GhComment, GhCommentUser, GhIssueComment, GhPr, GhProviderComment, GhRepo,
-        GhReview, GhReviewThreadsResponse, InputMode, MouseScrollRuns, MouseScrollTarget,
-        PendingMouseScroll, ProviderPr, ProviderUser, ReviewCommand, ReviewCommentCommand,
-        ReviewProviderKind, ReviewProviderPushOps, ReviewRemote, ReviewTargetMetadata,
-        SgrFragmentState, MAX_DISCRETE_MOUSE_SCROLL_ACTIONS_PER_FRAME, MOUSE_SCROLL_FLICK_VOLUME,
+        review_status_json_value, review_target_summary, run_editor_command,
+        save_review_pr_target_metadata, saved_pr_revision, sgr_mouse_fragment_state,
+        should_load_saved_review_fallback, sync_lookup_target_in, sync_pr_number,
+        update_mouse_scroll_block, verify_pr_revision_head, write_editor_snapshot, Args,
+        BlockedMouseScroll, Command, ControlTargetResolution, EditorSide, GhComment, GhCommentUser,
+        GhIssueComment, GhPr, GhProviderComment, GhRepo, GhReview, GhReviewThreadsResponse,
+        InputMode, MouseScrollRuns, MouseScrollTarget, PendingMouseScroll, ProviderPr,
+        ProviderUser, ReviewCommand, ReviewCommentCommand, ReviewProviderKind,
+        ReviewProviderPushOps, ReviewRemote, ReviewTargetMetadata, SgrFragmentState,
+        MAX_DISCRETE_MOUSE_SCROLL_ACTIONS_PER_FRAME, MOUSE_SCROLL_FLICK_VOLUME,
         MOUSE_SCROLL_SUPPRESSION_CAP,
     };
     use crate::app::{
@@ -13204,7 +13206,7 @@ mod tests {
         let mut app = App::new(diff, ViewMode::UnifiedPane, 0, false, None);
         app.set_review_persist_enabled(false);
         app.enable_review_mode();
-        set_review_pr_target_metadata(&mut app, &test_provider_pr());
+        save_review_pr_target_metadata(&mut app, &test_provider_pr()).unwrap();
         app.add_review_comment_from_cli(
             "new.txt",
             ReviewTargetKind::Line,
@@ -13259,7 +13261,7 @@ mod tests {
             "new\n".to_string(),
         );
         let mut app = App::new(diff, ViewMode::UnifiedPane, 0, false, None);
-        set_review_pr_target_metadata(&mut app, &test_gitlab_pr());
+        save_review_pr_target_metadata(&mut app, &test_gitlab_pr()).unwrap();
 
         assert_eq!(review_target_summary(&app).label, "MR #1 (feature)");
     }

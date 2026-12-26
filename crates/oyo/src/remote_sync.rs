@@ -868,7 +868,6 @@ pub(crate) fn run_cli(
         ReviewSyncWorkerResult::Pull { data, .. } => {
             let pr = data.pr().clone();
             app.set_review_pull_request_target(Some(crate::review_pull_request_target(&pr)));
-            crate::set_review_pr_target_metadata(&mut app, &pr);
             let stats = crate::apply_provider_comments_to_app(&mut app, *data)?;
             if json {
                 print_json(

@@ -2166,6 +2166,17 @@ impl App {
         }
     }
 
+    pub(crate) fn save_review_target_metadata(
+        &mut self,
+        metadata: ReviewTargetMetadata,
+    ) -> anyhow::Result<()> {
+        if self.review_target_metadata.as_ref() != Some(&metadata) || self.review_save_failed {
+            self.review_target_metadata = Some(metadata);
+            self.save_review_for_switch()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn review_target_metadata(&self) -> Option<&ReviewTargetMetadata> {
         self.review_target_metadata.as_ref()
     }
@@ -7757,12 +7768,16 @@ impl App {
 
     fn save_review_session(&mut self) -> anyhow::Result<Option<BTreeSet<u64>>> {
         let result = self.try_persist_review_session(&[]);
-        if result.is_err()
-            && (self.move_changes_onto_stored_review() || self.set_aside_unreadable_comments())
-        {
+        if result.is_err() && self.reconcile_review_save(false) {
             return self.try_persist_review_session(&[]);
         }
         result
+    }
+
+    fn reconcile_review_save(&mut self, pending_import: bool) -> bool {
+        ((pending_import || self.review_comments != self.review_session_baseline)
+            && self.move_changes_onto_stored_review())
+            || self.set_aside_unreadable_comments()
     }
 
     /// Another process rewrote comments of this session in a form this version
@@ -7819,7 +7834,7 @@ impl App {
     /// Another process saved this review while the session still showed inherited
     /// comments. Loads its comments and reapplies this session's changes to them.
     fn move_changes_onto_stored_review(&mut self) -> bool {
-        if !self.review_snapshot_pending || self.review_comments == self.review_session_baseline {
+        if !self.review_snapshot_pending {
             return false;
         }
         let Some(path) = self.review_db_path.clone() else {
@@ -9389,6 +9404,17 @@ impl App {
     }
 
     pub(crate) fn upsert_provider_review_comment(
+        &mut self,
+        comment: ReviewComment,
+    ) -> anyhow::Result<u64> {
+        let result = self.try_upsert_provider_review_comment(comment.clone());
+        if result.is_err() && self.reconcile_review_save(true) {
+            return self.try_upsert_provider_review_comment(comment);
+        }
+        result
+    }
+
+    fn try_upsert_provider_review_comment(
         &mut self,
         comment: ReviewComment,
     ) -> anyhow::Result<u64> {
@@ -13347,6 +13373,68 @@ mod tests {
         assert_eq!(link.comment_id, "11");
         assert_eq!(link.thread_id.as_deref(), Some("thread-1"));
         assert_eq!(link.sync_state, "deleted");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn failed_pull_retry_keeps_unreadable_sibling_and_discards_unsaved_import() {
+        let base = temp_path("pull-retry-unreadable");
+        let mut app = persistent_test_app(&base);
+        app.enable_review_mode();
+        let unreadable = add_line_comment(&mut app, "Unreadable sibling");
+        let path = app.review_db_path.clone().unwrap();
+        let db = App::review_db(&path).unwrap();
+        make_unreadable(&app, unreadable as i64);
+        let before = stored_row(&app, unreadable as i64);
+        db.execute_batch(
+            "CREATE TRIGGER fault BEFORE INSERT ON comments
+             BEGIN SELECT RAISE(ABORT, 'pull retry fault'); END;",
+        )
+        .unwrap();
+
+        let mut incoming = line_comment();
+        incoming.provider = Some(provider_link("clean"));
+        let error = app
+            .upsert_provider_review_comment(incoming.clone())
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("pull retry fault"),
+            "{error:#}"
+        );
+        assert!(app.review_comments.is_empty());
+
+        db.execute_batch("DROP TRIGGER fault;").unwrap();
+        app.save_review_for_switch().unwrap();
+        assert_eq!(stored_row(&app, unreadable as i64), before);
+        assert!(live_comments(&base).is_empty());
+        assert_ne!(
+            app.upsert_provider_review_comment(incoming).unwrap(),
+            unreadable
+        );
+        assert_eq!(app.review_comments.len(), 1);
+        assert_eq!(stored_row(&app, unreadable as i64), before);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn pull_reapplies_import_after_another_session_saves_the_inherited_review() {
+        let base = temp_path("pull-retry-inherited");
+        let (mut writer, mut stale) = inherited_review(&base);
+        assert!(writer
+            .set_review_comment_resolved_from_cli(1, true)
+            .unwrap());
+
+        let mut incoming = line_comment();
+        incoming.body = "Provider comment".to_string();
+        incoming.provider = Some(provider_link("clean"));
+        let id = stale.upsert_provider_review_comment(incoming).unwrap();
+
+        let mut reopened = persistent_test_app(&base);
+        reopened.load_review_mode();
+        assert_eq!(reopened.review_comments.len(), 3);
+        assert!(reopened.review_comments[0].resolved);
+        assert_eq!(reopened.review_comments[2].id, id);
+        assert_eq!(reopened.review_comments[2].body, "Provider comment");
         let _ = std::fs::remove_dir_all(base);
     }
 

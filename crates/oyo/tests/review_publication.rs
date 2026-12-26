@@ -107,6 +107,10 @@ case "$*" in
         echo '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T","isResolved":false,"comments":{"nodes":[{"fullDatabaseId":44}],"pageInfo":{"hasNextPage":false}}},{"id":"Root","isResolved":false,"comments":{"nodes":[{"fullDatabaseId":99}],"pageInfo":{"hasNextPage":false}}}],"pageInfo":{"hasNextPage":false}}}}}}'
         ;;
     "api repos/owner/repo/pulls/"*"/comments --paginate"*)
+        if [ "${TEST_EMPTY_PULL:-}" = yes ]; then
+            echo '[]'
+            exit 0
+        fi
         printf '['
         comment 44 parent
         if [ -f expose_post ]; then
@@ -866,6 +870,38 @@ fn pull_save_failure_keeps_committed_siblings_and_retries_without_duplicates() {
         );
         assert_eq!(saved(), repaired);
         assert!(review.posts().is_empty());
+    }
+}
+
+#[test]
+fn empty_pull_reports_failed_review_target_update() {
+    for target in ["main..feature", "https://github.com/owner/repo/pull/7"] {
+        let review = Review::new();
+        let pull = || {
+            review
+                .command(7, &["pull", "-t", target])
+                .env("TEST_EMPTY_PULL", "yes")
+                .output()
+                .unwrap()
+        };
+        let empty = Review::json(pull());
+        assert_eq!(empty["pulled"], 0, "{empty}");
+        let db = Connection::open(review.db_path()).unwrap();
+        db.execute_batch(
+            "UPDATE reviews SET target_json = json_set(target_json, '$.prRepo', 'old-owner/repo');
+             CREATE TRIGGER fault BEFORE UPDATE ON reviews
+             BEGIN SELECT RAISE(ABORT, 'target save fault'); END;",
+        )
+        .unwrap();
+
+        let failed = pull();
+        assert!(!failed.status.success(), "{target}: {failed:?}");
+        let failure = Review::push_json(failed);
+        assert!(
+            failure["errors"].to_string().contains("target save fault"),
+            "{failure}"
+        );
+        assert!(failure.get("pulled").is_none(), "{failure}");
     }
 }
 
