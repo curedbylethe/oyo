@@ -549,7 +549,7 @@ For your comments, push can:
 - delete comments you removed locally
 - resolve or unresolve linked provider review threads when the provider API supports it
 
-With persistent review storage, pushes that share the same review database also share a publication journal. A later push recovers a recorded comment or reply if saving the review failed. If the journal cannot confirm whether the provider accepted a post, pull and inspect the provider before retrying. Oyo blocks automatic reposts in this case.
+With persistent review storage, pushes that share the same review database also share a publication journal. A later pull or push recovers a recorded comment or reply if saving the review failed. If a pull overlaps a post to the same review, try pulling again once the push finishes. If the journal cannot confirm whether the provider accepted a post, pull and inspect the provider before retrying. Oyo blocks automatic reposts in this case.
 
 Resolve changes are sent once per review thread. Forgejo has no review-thread resolve endpoint. A Forgejo resolve attempt produces a warning and does not block other push changes. Pull request conversation comments and local-only comments keep their resolved state locally because they have no provider review thread.
 

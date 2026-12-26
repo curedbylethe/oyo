@@ -294,6 +294,34 @@ fn pull_replays_receipt_before_importing_the_published_comment() {
 }
 
 #[test]
+fn pull_cannot_import_a_post_during_its_publication_window() {
+    let review = Review::new();
+    review.add("draft");
+    let push = review.start_delayed_push("TEST_SLOW_BODY", "draft", "posts");
+    fs::write(review.dir.join("expose_post"), "").unwrap();
+    let concurrent_pull = review.command(7, &["pull", "--pr", "7"]).output().unwrap();
+    let pushed = review.finish_delayed_push(push);
+    assert_eq!(pushed["created"], 1, "{pushed}");
+    assert!(!concurrent_pull.status.success(), "{concurrent_pull:?}");
+    assert!(
+        String::from_utf8_lossy(&concurrent_pull.stderr).contains("still running for this review")
+    );
+
+    let pulled = Review::json(review.command(7, &["pull", "--pr", "7"]).output().unwrap());
+    assert_eq!(pulled["pulled"], 2, "{pulled}");
+    let db = Connection::open(review.db_path()).unwrap();
+    let count: u64 = db
+        .query_row(
+            "SELECT count(*) FROM comments
+             WHERE review_key = ?1 AND json_extract(comment_json, '$.provider.commentId') = '99'",
+            [pulled["reviewKey"].as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
 fn overlapping_pushes_post_once() {
     let review = Review::new();
     review.add("draft");
@@ -351,6 +379,42 @@ fn initial_replay_cannot_publish_from_an_outdated_worker_snapshot() {
         .contains("changed during this push"));
     assert_eq!(review.posts().lines().count(), 1);
     assert!(!review.dir.join("patches").exists());
+}
+
+#[test]
+fn replay_rechecks_draft_after_an_earlier_provider_request() {
+    let review = Review::new();
+    review.add("reject");
+    review.add("original");
+    review.set_save_failure(true);
+    assert_eq!(review.push("7")["created"], 1);
+    review.set_save_failure(false);
+    for (id, body) in [("1", "blocker"), ("2", "old")] {
+        Review::json(
+            review
+                .command(7, &["comment", "edit", id, "--body", body])
+                .output()
+                .unwrap(),
+        );
+    }
+    fs::remove_file(review.dir.join("posts")).unwrap();
+    let first = review.start_delayed_push("TEST_SLOW_BODY", "blocker", "posts");
+    Review::json(
+        review
+            .command(7, &["comment", "edit", "2", "--body", "new"])
+            .output()
+            .unwrap(),
+    );
+    let second = review.push("7");
+    let first = review.finish_delayed_push(first);
+
+    assert_eq!(second["updated"], 1, "{second}");
+    assert_eq!(first["updated"], 0, "{first}");
+    assert!(first["warnings"]
+        .to_string()
+        .contains("changed during this push"));
+    let patches = fs::read_to_string(review.dir.join("patches")).unwrap();
+    assert_eq!(patches, r#"{"body":"new"}"#);
 }
 
 #[test]

@@ -186,10 +186,6 @@ impl PublicationJournal {
         })
     }
 
-    pub(crate) fn recover_traditional(&self, app: &mut App, pr: &ProviderPr) -> Result<()> {
-        self.recover_for_app(app, &traditional_destination(pr))
-    }
-
     fn recover_for_app(&self, app: &mut App, destination: &str) -> Result<()> {
         for (submitted, provider) in self.receipts(destination)? {
             app.apply_review_comment_receipt(&submitted, provider);
@@ -203,6 +199,40 @@ impl PublicationJournal {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
         Ok(saved_draft(&conn, local_key, &self.review_key)?)
+    }
+
+    fn pending_state_matches(&self, draft: &ReviewComment) -> Result<bool> {
+        Ok(self.saved_comment(&draft.local_key)?.is_some_and(|saved| {
+            saved.body == draft.body
+                && saved.deleted == draft.deleted
+                && saved.resolved == draft.resolved
+                && saved.pending_snapshot == draft.pending_snapshot
+                && saved.resolution_snapshot == draft.resolution_snapshot
+        }))
+    }
+
+    fn lock(&self, destination: &str, import: bool) -> Result<std::fs::File> {
+        let path = self.review_db.with_file_name(format!(
+            "provider-sync-{}.lock",
+            crate::review_hash(destination)
+        ));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        let result = if import {
+            file.try_lock()
+        } else {
+            file.try_lock_shared()
+        };
+        match result {
+            Ok(()) => Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                bail!("A push or pull is still running for this review. Try again after it completes.")
+            }
+            Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+        }
     }
 
     fn path(&self) -> std::path::PathBuf {
@@ -250,6 +280,25 @@ impl PublicationJournal {
     }
 }
 
+pub(crate) fn prepare_provider_import(
+    app: &mut App,
+    pr: &ProviderPr,
+) -> Result<Option<std::fs::File>> {
+    let Some(journal) = PublicationJournal::from_app(app) else {
+        return Ok(None);
+    };
+    let destination = if app.is_remote_session() {
+        RemoteReviewContext::from_app(app)?.target.canonical_url()
+    } else {
+        traditional_destination(pr)
+    };
+    // A provider can expose the new comment before its POST returns a receipt.
+    // Keep publication out of the replay and import window for this destination.
+    let guard = journal.lock(&destination, true)?;
+    journal.recover_for_app(app, &destination)?;
+    Ok(Some(guard))
+}
+
 pub(crate) fn complete_reply_metadata(
     submitted: &ReviewComment,
     provider: &mut ReviewProviderComment,
@@ -289,6 +338,7 @@ pub(crate) fn push_traditional(
     let destination = traditional_destination(pr);
     let mut recovered = Vec::new();
     let mut stale = std::collections::BTreeSet::new();
+    let mut replayed = std::collections::BTreeMap::new();
     for (submitted, provider) in journal.receipts(&destination)? {
         let Some(current) = comments
             .iter_mut()
@@ -304,24 +354,25 @@ pub(crate) fn push_traditional(
         ) {
             continue;
         }
-        let pending_write = current.deleted
-            || current.body != submitted.body
-            || provider
-                .thread_resolved
-                .is_some_and(|resolved| resolved != current.resolved);
-        if pending_write
-            && !journal
-                .saved_comment(&current.local_key)?
-                .is_some_and(|saved| {
-                    saved.body == current.body
-                        && saved.deleted == current.deleted
-                        && saved.resolved == current.resolved
-                        && saved.pending_snapshot == current.pending_snapshot
-                        && saved.resolution_snapshot == current.resolution_snapshot
-                })
-        {
-            stale.insert(current.id);
-            continue;
+        let pending_thread = provider.thread_id.as_ref().filter(|_| {
+            !current.deleted
+                && provider.api_kind == "review"
+                && provider
+                    .thread_resolved
+                    .is_some_and(|resolved| resolved != current.resolved)
+        });
+        if current.deleted || current.body != submitted.body || pending_thread.is_some() {
+            if !journal.pending_state_matches(current)? {
+                stale.insert(current.id);
+                continue;
+            }
+            replayed.insert(
+                current.local_key.clone(),
+                ReplayedDraft {
+                    comment: current.clone(),
+                    pending_thread: pending_thread.cloned(),
+                },
+            );
         }
         *current = merged;
         recovered.push(ReviewPushChange {
@@ -337,6 +388,7 @@ pub(crate) fn push_traditional(
         destination,
         reviewed: None,
         selected: None,
+        replayed,
     };
     let mut outcome = crate::push_review_comments_to_provider_with_ops(comments, pr, &mut ops)?;
     recovered.append(&mut outcome.changes);
@@ -367,18 +419,45 @@ pub(crate) fn saved_draft(
     Ok(drafts.into_iter().flatten().next())
 }
 
+struct ReplayedDraft {
+    comment: ReviewComment,
+    pending_thread: Option<String>,
+}
+
 struct JournaledPushOps<'a> {
     inner: Box<dyn ReviewProviderPushOps + 'a>,
     journal: Option<&'a PublicationJournal>,
     destination: String,
     reviewed: Option<(&'a RemoteReviewContext, &'a AtomicBool)>,
     selected: Option<ReviewComment>,
+    replayed: std::collections::BTreeMap<String, ReplayedDraft>,
 }
 
 impl JournaledPushOps<'_> {
     fn verify_revision(&self) -> Result<()> {
         if let Some((context, canceled)) = self.reviewed {
             context.verify_revision(canceled)?;
+        }
+        Ok(())
+    }
+
+    fn verify_replayed_draft(&self, draft: &ReplayedDraft) -> Result<()> {
+        let journal = self
+            .journal
+            .ok_or_else(|| anyhow!("Publishing requires persistent review storage"))?;
+        if !journal.pending_state_matches(&draft.comment)? {
+            bail!("Comment {} changed during this push. Reload the review and push again to recover it.", draft.comment.id);
+        }
+        Ok(())
+    }
+
+    fn verify_selected_replay(&self) -> Result<()> {
+        if let Some(draft) = self
+            .selected
+            .as_ref()
+            .and_then(|comment| self.replayed.get(&comment.local_key))
+        {
+            self.verify_replayed_draft(draft)?;
         }
         Ok(())
     }
@@ -426,6 +505,7 @@ impl JournaledPushOps<'_> {
         {
             bail!("The saved draft changed during publication. Check the draft and push again.");
         }
+        let _publication_guard = journal.lock(&self.destination, false)?;
         let claimed = conn.execute(
             "INSERT INTO mutations (operation_key, submitted, receipt) VALUES (?1, ?2, NULL)
              ON CONFLICT(operation_key) DO NOTHING",
@@ -493,14 +573,23 @@ impl ReviewProviderPushOps for JournaledPushOps<'_> {
         body: &str,
     ) -> Result<ReviewProviderComment> {
         self.verify_revision()?;
+        self.verify_selected_replay()?;
         self.inner.update(provider, body)
     }
     fn delete(&mut self, provider: &ReviewProviderComment) -> Result<()> {
         self.verify_revision()?;
+        self.verify_selected_replay()?;
         self.inner.delete(provider)
     }
     fn set_thread_resolved(&mut self, thread_id: &str, resolved: bool) -> Result<()> {
         self.verify_revision()?;
+        for draft in self
+            .replayed
+            .values()
+            .filter(|draft| draft.pending_thread.as_deref() == Some(thread_id))
+        {
+            self.verify_replayed_draft(draft)?;
+        }
         self.inner.set_thread_resolved(thread_id, resolved)
     }
 }
@@ -550,6 +639,7 @@ pub(crate) fn spawn(
                     destination: context.target.canonical_url(),
                     reviewed: Some((&context, &canceled)),
                     selected: None,
+                    replayed: Default::default(),
                 };
                 let outcome =
                     crate::push_review_comments_to_provider_with_ops(comments, &pr, &mut ops)?;
