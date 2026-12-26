@@ -80,9 +80,7 @@ impl RemoteReviewContext {
 
     pub(crate) fn recover_receipts(&self, app: &mut App) -> Result<()> {
         if let Some(journal) = &self.journal {
-            for (submitted, provider) in journal.receipts(&self.target.canonical_url())? {
-                app.apply_review_comment_receipt(&submitted, provider);
-            }
+            journal.recover_for_app(app, &self.target.canonical_url())?;
         }
         Ok(())
     }
@@ -188,6 +186,25 @@ impl PublicationJournal {
         })
     }
 
+    pub(crate) fn recover_traditional(&self, app: &mut App, pr: &ProviderPr) -> Result<()> {
+        self.recover_for_app(app, &traditional_destination(pr))
+    }
+
+    fn recover_for_app(&self, app: &mut App, destination: &str) -> Result<()> {
+        for (submitted, provider) in self.receipts(destination)? {
+            app.apply_review_comment_receipt(&submitted, provider);
+        }
+        Ok(())
+    }
+
+    fn saved_comment(&self, local_key: &str) -> Result<Option<ReviewComment>> {
+        let conn = rusqlite::Connection::open_with_flags(
+            &self.review_db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        Ok(saved_draft(&conn, local_key, &self.review_key)?)
+    }
+
     fn path(&self) -> std::path::PathBuf {
         self.review_db.with_file_name("provider-sync.db")
     }
@@ -249,6 +266,16 @@ pub(crate) fn complete_reply_metadata(
     }
 }
 
+fn traditional_destination(pr: &ProviderPr) -> String {
+    crate::remote::RemoteTarget {
+        provider: pr.provider,
+        host: pr.host.to_ascii_lowercase(),
+        repo: pr.repo.clone(),
+        kind: crate::remote::RemoteTargetKind::Review(pr.number),
+    }
+    .canonical_url()
+}
+
 pub(crate) fn push_traditional(
     mut comments: Vec<ReviewComment>,
     pr: &ProviderPr,
@@ -259,14 +286,9 @@ pub(crate) fn push_traditional(
     let Some(journal) = journal else {
         return crate::push_review_comments_to_provider_with_ops(comments, pr, inner.as_mut());
     };
-    let destination = crate::remote::RemoteTarget {
-        provider: pr.provider,
-        host: pr.host.to_ascii_lowercase(),
-        repo: pr.repo.clone(),
-        kind: crate::remote::RemoteTargetKind::Review(pr.number),
-    }
-    .canonical_url();
+    let destination = traditional_destination(pr);
     let mut recovered = Vec::new();
+    let mut stale = std::collections::BTreeSet::new();
     for (submitted, provider) in journal.receipts(&destination)? {
         let Some(current) = comments
             .iter_mut()
@@ -274,14 +296,41 @@ pub(crate) fn push_traditional(
         else {
             continue;
         };
-        if crate::app::review::merge_review_comment_receipt(current, &submitted, provider.clone()) {
-            recovered.push(ReviewPushChange {
-                id: current.id,
-                submitted,
-                provider,
-            });
+        let mut merged = current.clone();
+        if !crate::app::review::merge_review_comment_receipt(
+            &mut merged,
+            &submitted,
+            provider.clone(),
+        ) {
+            continue;
         }
+        let pending_write = current.deleted
+            || current.body != submitted.body
+            || provider
+                .thread_resolved
+                .is_some_and(|resolved| resolved != current.resolved);
+        if pending_write
+            && !journal
+                .saved_comment(&current.local_key)?
+                .is_some_and(|saved| {
+                    saved.body == current.body
+                        && saved.deleted == current.deleted
+                        && saved.resolved == current.resolved
+                        && saved.pending_snapshot == current.pending_snapshot
+                        && saved.resolution_snapshot == current.resolution_snapshot
+                })
+        {
+            stale.insert(current.id);
+            continue;
+        }
+        *current = merged;
+        recovered.push(ReviewPushChange {
+            id: current.id,
+            submitted,
+            provider,
+        });
     }
+    comments.retain(|comment| !stale.contains(&comment.id));
     let mut ops = JournaledPushOps {
         inner,
         journal: Some(journal),
@@ -292,6 +341,10 @@ pub(crate) fn push_traditional(
     let mut outcome = crate::push_review_comments_to_provider_with_ops(comments, pr, &mut ops)?;
     recovered.append(&mut outcome.changes);
     outcome.changes = recovered;
+    outcome.skipped += stale.len();
+    outcome.warnings.extend(stale.into_iter().map(|id| {
+        format!("Comment {id} changed during this push. Reload the review and push again to recover it.")
+    }));
     Ok(outcome)
 }
 
@@ -356,22 +409,16 @@ impl JournaledPushOps<'_> {
         if let Some((submitted, receipt)) = receipt {
             return match receipt {
                 Some(receipt) => {
-                    let provider = serde_json::from_str(&receipt)?;
                     let submitted: ReviewComment = serde_json::from_str(&submitted)?;
-                    if submitted.body == comment.body {
-                        Ok(provider)
-                    } else {
-                        self.inner.update(&provider, &comment.body)
+                    if submitted.body != comment.body {
+                        bail!("The published draft for comment {} changed during this push. Reload the review and push again to recover it.", comment.id);
                     }
+                    Ok(serde_json::from_str(&receipt)?)
                 },
                 None => Err(anyhow!("Comment {} has an uncertain publication outcome. Pull and inspect the provider before retrying; automatic reposting is blocked to prevent duplicates.", comment.id)),
             };
         }
-        let review_db = rusqlite::Connection::open_with_flags(
-            &journal.review_db,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
-        let saved = saved_draft(&review_db, &comment.local_key, &journal.review_key)?
+        let saved = journal.saved_comment(&comment.local_key)?
             .ok_or_else(|| anyhow!("Draft identity was not saved. Check review storage and save the draft before pushing."))?;
         if saved.deleted
             || saved.body != comment.body

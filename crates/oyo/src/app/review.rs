@@ -6655,7 +6655,10 @@ impl App {
             .is_some_and(|provider| {
                 provider.comment_id.is_empty() && provider.in_reply_to_id.is_some()
             });
-        if pending_reply && self.review_live_diff().remote_snapshot.is_none() {
+        if pending_reply
+            && self.review_db_path.is_none()
+            && self.review_live_diff().remote_snapshot.is_none()
+        {
             self.review_comments.remove(idx);
             return;
         }
@@ -13049,6 +13052,45 @@ mod tests {
             .review_comments_for_sync()
             .iter()
             .all(|comment| comment.id != reply_id));
+    }
+
+    #[test]
+    fn deleted_traditional_reply_can_recover_its_publication_receipt() {
+        let base = temp_path("recover-deleted-reply");
+        let mut app = persistent_test_app(&base);
+        app.enable_review_mode();
+        let parent_id = add_line_comment(&mut app, "parent");
+        let parent = app.review_comments[0].clone();
+        let mut parent_provider = provider_link("clean");
+        parent_provider.thread_id = Some("thread-1".to_string());
+        parent_provider.thread_resolved = Some(false);
+        assert!(app.apply_review_comment_receipt(&parent, parent_provider));
+        let reply_id = app
+            .add_review_reply_from_cli(parent_id, "removed while publishing".to_string())
+            .unwrap();
+        let submitted = app.review_comments[1].clone();
+
+        let mut external = persistent_test_app(&base);
+        external.load_review_mode();
+        assert!(external.remove_review_comment_from_cli(reply_id).unwrap());
+
+        let mut reopened = persistent_test_app(&base);
+        reopened.load_review_mode();
+        let mut receipt = provider_link("clean");
+        receipt.comment_id = "11".to_string();
+        crate::remote_sync::complete_reply_metadata(&submitted, &mut receipt);
+        assert!(reopened.apply_review_comment_receipt(&submitted, receipt));
+        let deleted = reopened
+            .review_comments_for_sync()
+            .into_iter()
+            .find(|comment| comment.id == reply_id)
+            .unwrap();
+        assert!(deleted.deleted);
+        let link = deleted.provider.unwrap();
+        assert_eq!(link.comment_id, "11");
+        assert_eq!(link.thread_id.as_deref(), Some("thread-1"));
+        assert_eq!(link.sync_state, "deleted");
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

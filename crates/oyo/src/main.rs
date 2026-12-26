@@ -5750,6 +5750,11 @@ fn apply_provider_comments_to_app(
     app: &mut App,
     data: ReviewPullRemoteData,
 ) -> Result<ReviewPullStats> {
+    if !app.is_remote_session() {
+        if let Some(journal) = remote_sync::PublicationJournal::from_app(app) {
+            journal.recover_traditional(app, data.pr())?;
+        }
+    }
     let mut changed = Vec::new();
     let mut skipped = 0usize;
     match data {

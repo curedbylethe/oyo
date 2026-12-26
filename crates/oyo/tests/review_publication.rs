@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -56,12 +56,24 @@ set -eu
 comment() {
     printf '{"id":%s,"body":"%s","path":"file.txt","line":1,"side":"RIGHT","commit_id":"%s","user":{"login":"me"},"created_at":"2025-01-01T00:00:00Z","updated_at":"2025-01-01T00:00:00Z"}' "$1" "$2" "$TEST_HEAD"
 }
+wait_for_finish() {
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        [ -f finish ] && break
+        sleep 1
+    done
+}
 case "$*" in
     "pr view "*author,reviewRequests,reviews) echo '{}' ;;
     "pr view "*)
         printf '{"number":%s,"title":"Test","url":"https://github.com/owner/repo/pull/%s","baseRefName":"main","headRefName":"feature","baseRefOid":"%s","headRefOid":"%s"}\n' "$TEST_PR" "$TEST_PR" "$TEST_BASE" "$TEST_HEAD"
         ;;
-    "api user "*) echo '{"login":"me"}' ;;
+    "api user "*)
+        if [ "${TEST_WAIT_FOR_USER:-}" = yes ]; then
+            touch waiting_user
+            wait_for_finish
+        fi
+        echo '{"login":"me"}'
+        ;;
     "api repos/owner/repo "*) echo '{"full_name":"owner/repo"}' ;;
     "api graphql "*)
         echo '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T","isResolved":false,"comments":{"nodes":[{"fullDatabaseId":44}],"pageInfo":{"hasNextPage":false}}}],"pageInfo":{"hasNextPage":false}}}}}}'
@@ -69,6 +81,10 @@ case "$*" in
     "api repos/owner/repo/pulls/"*"/comments --paginate"*)
         printf '['
         comment 44 parent
+        if [ -f expose_post ]; then
+            printf ','
+            comment 99 draft
+        fi
         printf ']\n'
         ;;
     "api repos/owner/repo/"*" --paginate"*) echo '[]' ;;
@@ -81,13 +97,19 @@ case "$*" in
         case "$body" in
             *'"body":"uncertain"'*) echo 'gh: connection lost' >&2; exit 1 ;;
         esac
-        if [ -f slow ]; then
-            for i in 1 2 3 4 5 6 7 8 9 10; do
-                [ -f finish ] && break
-                sleep 1
-            done
-        fi
-        comment 99 posted
+        case "$body" in
+            *'"body":"'"${TEST_SLOW_BODY:-}"'"'*)
+                wait_for_finish
+                ;;
+        esac
+        case "$body" in
+            *'"body":"blocker"'*) comment 98 blocker ;;
+            *) comment 99 posted ;;
+        esac
+        ;;
+    "api --hostname github.com -X PATCH "*)
+        cat >> patches
+        comment 99 patched
         ;;
     *) echo "Unexpected gh arguments: $*" >&2; exit 1 ;;
 esac
@@ -143,6 +165,31 @@ esac
             command.args(["-t", "main..feature"]);
         }
         command
+    }
+
+    fn start_delayed_push(&self, env_var: &str, value: &str, marker: &str) -> Child {
+        let child = self
+            .command(7, &["push"])
+            .env(env_var, value)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let marker = self.dir.join(marker);
+        while !marker.is_file() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            marker.is_file(),
+            "The first push never reached its pause point"
+        );
+        child
+    }
+
+    fn finish_delayed_push(&self, child: Child) -> Value {
+        fs::write(self.dir.join("finish"), "").unwrap();
+        Self::json(child.wait_with_output().unwrap())
     }
 
     fn json(output: Output) -> Value {
@@ -222,27 +269,88 @@ fn shared_journal_recovers_inherited_draft_and_scopes_claims_by_review() {
 }
 
 #[test]
+fn pull_replays_receipt_before_importing_the_published_comment() {
+    let review = Review::new();
+    review.add("draft");
+    review.set_save_failure(true);
+    assert_eq!(review.push("7")["created"], 1);
+    review.set_save_failure(false);
+    fs::write(review.dir.join("expose_post"), "").unwrap();
+
+    let pulled = Review::json(review.command(7, &["pull", "--pr", "7"]).output().unwrap());
+    assert_eq!(pulled["pulled"], 2, "{pulled}");
+    assert_eq!(review.push("7")["created"], 0);
+    assert_eq!(review.posts().lines().count(), 1);
+    let db = Connection::open(review.db_path()).unwrap();
+    let count: u64 = db
+        .query_row(
+            "SELECT count(*) FROM comments
+             WHERE review_key = ?1 AND json_extract(comment_json, '$.provider.commentId') = '99'",
+            [pulled["reviewKey"].as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
 fn overlapping_pushes_post_once() {
     let review = Review::new();
     review.add("draft");
-    fs::write(review.dir.join("slow"), "").unwrap();
-    let first = review
-        .command(7, &["push"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while review.posts().is_empty() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let first = review.start_delayed_push("TEST_SLOW_BODY", "draft", "posts");
     let second = Review::json(review.command(7, &["push"]).output().unwrap());
-    fs::write(review.dir.join("finish"), "").unwrap();
-    let first = Review::json(first.wait_with_output().unwrap());
+    let first = review.finish_delayed_push(first);
     assert_eq!(first["created"], 1);
     assert_eq!(second["created"], 0);
     assert!(second["warnings"].to_string().contains("uncertain"));
     assert_eq!(review.posts().lines().count(), 1);
+}
+
+#[test]
+fn older_push_cannot_overwrite_a_newer_publication_receipt() {
+    let review = Review::new();
+    review.add("blocker");
+    review.add("old");
+    let first = review.start_delayed_push("TEST_SLOW_BODY", "blocker", "posts");
+    Review::json(
+        review
+            .command(7, &["comment", "edit", "2", "--body", "new"])
+            .output()
+            .unwrap(),
+    );
+    let second = review.push("7");
+    let first = review.finish_delayed_push(first);
+
+    assert_eq!(second["created"], 1, "{second}");
+    assert_eq!(first["created"], 1, "{first}");
+    assert!(first["warnings"]
+        .to_string()
+        .contains("changed during this push"));
+    assert_eq!(review.posts().lines().count(), 2);
+    assert!(!review.dir.join("patches").exists());
+}
+
+#[test]
+fn initial_replay_cannot_publish_from_an_outdated_worker_snapshot() {
+    let review = Review::new();
+    review.add("old");
+    let first = review.start_delayed_push("TEST_WAIT_FOR_USER", "yes", "waiting_user");
+    Review::json(
+        review
+            .command(7, &["comment", "edit", "1", "--body", "new"])
+            .output()
+            .unwrap(),
+    );
+    let second = review.push("7");
+    let first = review.finish_delayed_push(first);
+
+    assert_eq!(second["created"], 1, "{second}");
+    assert_eq!(first["updated"], 0, "{first}");
+    assert!(first["warnings"]
+        .to_string()
+        .contains("changed during this push"));
+    assert_eq!(review.posts().lines().count(), 1);
+    assert!(!review.dir.join("patches").exists());
 }
 
 #[test]
