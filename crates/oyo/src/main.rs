@@ -4213,9 +4213,10 @@ fn review_pr_target_metadata(
     metadata
 }
 
-fn set_review_pr_target_metadata(app: &mut App, pr: &ProviderPr) {
+fn save_review_pr_target_metadata(app: &mut App, pr: &ProviderPr) -> Result<()> {
     let metadata = review_pr_target_metadata(pr, app.review_target_metadata());
-    app.set_review_target_metadata(Some(metadata));
+    app.save_review_target_metadata(metadata)
+        .context("Save review target before importing provider comments")
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -5758,6 +5759,7 @@ fn apply_provider_comments_to_app(
     data: ReviewPullRemoteData,
 ) -> Result<ReviewPullStats> {
     let _publication_guard = remote_sync::prepare_provider_import(app, data.pr())?;
+    save_review_pr_target_metadata(app, data.pr())?;
     let mut changed = Vec::new();
     let mut skipped = 0usize;
     match data {
@@ -5769,16 +5771,11 @@ fn apply_provider_comments_to_app(
             reviews,
             conversation_users,
         } => {
-            if let Err(error) =
-                app.canonicalize_review_provider_repo(pr.provider.id(), pr.number, &pr.repo)
-            {
-                app.notify(ToastEvent::SelectionActionFailed(format!(
-                    "Review has unsaved changes: {error:#}"
-                )));
-            }
+            app.canonicalize_review_provider_repo(pr.provider.id(), pr.number, &pr.repo)
+                .context("Save canonical review repository before pulling")?;
             for comment in provider_comments {
                 match github_comment_to_review_comment(app, &pr, &user.login, comment) {
-                    Ok(comment) => changed.push(app.upsert_provider_review_comment(comment)),
+                    Ok(comment) => changed.push(app.upsert_provider_review_comment(comment)?),
                     Err(_) => skipped += 1,
                 }
             }
@@ -5788,14 +5785,14 @@ fn apply_provider_comments_to_app(
                     continue;
                 }
                 match github_issue_comment_to_review_comment(app, &pr, &user.login, comment) {
-                    Ok(comment) => changed.push(app.upsert_provider_review_comment(comment)),
+                    Ok(comment) => changed.push(app.upsert_provider_review_comment(comment)?),
                     Err(_) => skipped += 1,
                 }
             }
             for review in reviews {
                 match github_review_to_review_comment(app, &pr, review) {
                     Ok(Some(comment)) => {
-                        changed.push(app.upsert_provider_review_comment(comment));
+                        changed.push(app.upsert_provider_review_comment(comment)?);
                     }
                     Ok(None) => {}
                     Err(_) => skipped += 1,
@@ -5812,7 +5809,7 @@ fn apply_provider_comments_to_app(
                     gitlab::discussion_to_review_comments(app, &pr, &user.login, discussion)
                 {
                     match comment {
-                        Ok(comment) => changed.push(app.upsert_provider_review_comment(comment)),
+                        Ok(comment) => changed.push(app.upsert_provider_review_comment(comment)?),
                         Err(_) => skipped += 1,
                     }
                 }
@@ -5826,13 +5823,13 @@ fn apply_provider_comments_to_app(
         } => {
             for comment in forgejo::review_comments_to_oyo(app, &pr, &user.login, review_comments) {
                 match comment {
-                    Ok(comment) => changed.push(app.upsert_provider_review_comment(comment)),
+                    Ok(comment) => changed.push(app.upsert_provider_review_comment(comment)?),
                     Err(_) => skipped += 1,
                 }
             }
             for comment in issue_comments {
                 match forgejo::issue_comment_to_oyo(app, &pr, &user.login, comment) {
-                    Ok(comment) => changed.push(app.upsert_provider_review_comment(comment)),
+                    Ok(comment) => changed.push(app.upsert_provider_review_comment(comment)?),
                     Err(_) => skipped += 1,
                 }
             }
@@ -7584,7 +7581,22 @@ fn handle_review_command(command: &Command, config: &config::Config, args: &Args
             target,
             pr,
             json,
-        }) => handle_review_pull_command(items, target.as_deref(), *pr, *json, config, args),
+        }) => {
+            let result =
+                handle_review_pull_command(items, target.as_deref(), *pr, *json, config, args);
+            if let Err(error) = &result {
+                if *json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "ok": false,
+                            "errors": [format!("{error:#}")],
+                        }))?
+                    );
+                }
+            }
+            result.map_err(|error| anyhow!("{error:#}"))
+        }
         Some(ReviewCommand::Push {
             args: items,
             target,
@@ -9299,7 +9311,6 @@ fn run_app(terminal: &mut TuiTerminal, app: &mut App, context: RunContext<'_>) -
                         user.avatar_url.clone(),
                     );
                     app.set_review_pull_request_target(Some(review_pull_request_target(&pr)));
-                    set_review_pr_target_metadata(app, &pr);
                     match apply_provider_comments_to_app(app, *data) {
                         Ok(pull) if action == ReviewSyncAction::Sync => {
                             review_sync_pull_stats = Some(pull);
@@ -9332,7 +9343,7 @@ fn run_app(terminal: &mut TuiTerminal, app: &mut App, context: RunContext<'_>) -
                         Err(error) => {
                             app.set_review_sync_status(None);
                             app.notify(ToastEvent::SelectionActionFailed(format!(
-                                "Pull failed: {error}"
+                                "Pull failed: {error:#}"
                             )));
                         }
                     }
@@ -10413,15 +10424,16 @@ mod tests {
         push_review_comments_to_provider_with_ops, render_editor_args, resolve_control_target,
         resolve_view_mode, review_author_from_cli, review_comments_json_value,
         review_pr_target_metadata, review_provider_for_configured_host, review_remote,
-        review_status_json_value, review_target_summary, run_editor_command, saved_pr_revision,
-        set_review_pr_target_metadata, sgr_mouse_fragment_state, should_load_saved_review_fallback,
-        sync_lookup_target_in, sync_pr_number, update_mouse_scroll_block, verify_pr_revision_head,
-        write_editor_snapshot, Args, BlockedMouseScroll, Command, ControlTargetResolution,
-        EditorSide, GhComment, GhCommentUser, GhIssueComment, GhPr, GhProviderComment, GhRepo,
-        GhReview, GhReviewThreadsResponse, InputMode, MouseScrollRuns, MouseScrollTarget,
-        PendingMouseScroll, ProviderPr, ProviderUser, ReviewCommand, ReviewCommentCommand,
-        ReviewProviderKind, ReviewProviderPushOps, ReviewRemote, ReviewTargetMetadata,
-        SgrFragmentState, MAX_DISCRETE_MOUSE_SCROLL_ACTIONS_PER_FRAME, MOUSE_SCROLL_FLICK_VOLUME,
+        review_status_json_value, review_target_summary, run_editor_command,
+        save_review_pr_target_metadata, saved_pr_revision, sgr_mouse_fragment_state,
+        should_load_saved_review_fallback, sync_lookup_target_in, sync_pr_number,
+        update_mouse_scroll_block, verify_pr_revision_head, write_editor_snapshot, Args,
+        BlockedMouseScroll, Command, ControlTargetResolution, EditorSide, GhComment, GhCommentUser,
+        GhIssueComment, GhPr, GhProviderComment, GhRepo, GhReview, GhReviewThreadsResponse,
+        InputMode, MouseScrollRuns, MouseScrollTarget, PendingMouseScroll, ProviderPr,
+        ProviderUser, ReviewCommand, ReviewCommentCommand, ReviewProviderKind,
+        ReviewProviderPushOps, ReviewRemote, ReviewTargetMetadata, SgrFragmentState,
+        MAX_DISCRETE_MOUSE_SCROLL_ACTIONS_PER_FRAME, MOUSE_SCROLL_FLICK_VOLUME,
         MOUSE_SCROLL_SUPPRESSION_CAP,
     };
     use crate::app::{
@@ -10863,19 +10875,21 @@ mod tests {
         let mut app = App::new(diff, ViewMode::UnifiedPane, 0, false, None);
         app.set_review_persist_enabled(false);
         app.enable_review_mode();
-        let old_id = app.upsert_provider_review_comment(sync_comment(
-            10,
-            "review",
-            Some("thread"),
-            Some(false),
-            false,
-        ));
+        let old_id = app
+            .upsert_provider_review_comment(sync_comment(
+                10,
+                "review",
+                Some("thread"),
+                Some(false),
+                false,
+            ))
+            .unwrap();
         assert!(app
             .canonicalize_review_provider_repo("github", pr.number, "new-owner/new-repo")
             .unwrap());
         let mut incoming = sync_comment(10, "review", Some("thread"), Some(false), false);
         incoming.provider.as_mut().unwrap().repo = "new-owner/new-repo".to_string();
-        let canonical_id = app.upsert_provider_review_comment(incoming);
+        let canonical_id = app.upsert_provider_review_comment(incoming).unwrap();
         assert_eq!(old_id, canonical_id);
         assert_eq!(app.review_comment_count(), 1);
     }
@@ -11077,12 +11091,14 @@ mod tests {
         assert_eq!(provider.api_kind, "review_submission");
         assert_eq!(provider.sync_state, "clean");
 
-        let first = app.upsert_provider_review_comment(comment);
-        let second = app.upsert_provider_review_comment(
-            github_review_to_review_comment(&app, &test_provider_pr(), review)
-                .unwrap()
-                .unwrap(),
-        );
+        let first = app.upsert_provider_review_comment(comment).unwrap();
+        let second = app
+            .upsert_provider_review_comment(
+                github_review_to_review_comment(&app, &test_provider_pr(), review)
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
         assert_eq!(first, second);
         assert_eq!(app.review_comment_count(), 1);
         assert!(!app.pull_request_comment_can_reply(first));
@@ -13190,7 +13206,7 @@ mod tests {
         let mut app = App::new(diff, ViewMode::UnifiedPane, 0, false, None);
         app.set_review_persist_enabled(false);
         app.enable_review_mode();
-        set_review_pr_target_metadata(&mut app, &test_provider_pr());
+        save_review_pr_target_metadata(&mut app, &test_provider_pr()).unwrap();
         app.add_review_comment_from_cli(
             "new.txt",
             ReviewTargetKind::Line,
@@ -13245,7 +13261,7 @@ mod tests {
             "new\n".to_string(),
         );
         let mut app = App::new(diff, ViewMode::UnifiedPane, 0, false, None);
-        set_review_pr_target_metadata(&mut app, &test_gitlab_pr());
+        save_review_pr_target_metadata(&mut app, &test_gitlab_pr()).unwrap();
 
         assert_eq!(review_target_summary(&app).label, "MR #1 (feature)");
     }

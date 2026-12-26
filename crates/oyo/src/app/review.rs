@@ -2166,6 +2166,17 @@ impl App {
         }
     }
 
+    pub(crate) fn save_review_target_metadata(
+        &mut self,
+        metadata: ReviewTargetMetadata,
+    ) -> anyhow::Result<()> {
+        if self.review_target_metadata.as_ref() != Some(&metadata) || self.review_save_failed {
+            self.review_target_metadata = Some(metadata);
+            self.save_review_for_switch()?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn review_target_metadata(&self) -> Option<&ReviewTargetMetadata> {
         self.review_target_metadata.as_ref()
     }
@@ -7757,12 +7768,16 @@ impl App {
 
     fn save_review_session(&mut self) -> anyhow::Result<Option<BTreeSet<u64>>> {
         let result = self.try_persist_review_session(&[]);
-        if result.is_err()
-            && (self.move_changes_onto_stored_review() || self.set_aside_unreadable_comments())
-        {
+        if result.is_err() && self.reconcile_review_save(false) {
             return self.try_persist_review_session(&[]);
         }
         result
+    }
+
+    fn reconcile_review_save(&mut self, pending_import: bool) -> bool {
+        ((pending_import || self.review_comments != self.review_session_baseline)
+            && self.move_changes_onto_stored_review())
+            || self.set_aside_unreadable_comments()
     }
 
     /// Another process rewrote comments of this session in a form this version
@@ -7819,7 +7834,7 @@ impl App {
     /// Another process saved this review while the session still showed inherited
     /// comments. Loads its comments and reapplies this session's changes to them.
     fn move_changes_onto_stored_review(&mut self) -> bool {
-        if !self.review_snapshot_pending || self.review_comments == self.review_session_baseline {
+        if !self.review_snapshot_pending {
             return false;
         }
         let Some(path) = self.review_db_path.clone() else {
@@ -9269,7 +9284,7 @@ impl App {
         }
         let id = current.id;
         let written = self.save_push_comments(previous)?;
-        let id = self.review_comment_id_after_push(&submitted.local_key, id);
+        let id = self.review_comment_id_after_save(&submitted.local_key, id);
         Ok(written
             .as_ref()
             .is_none_or(|ids| ids.contains(&id))
@@ -9324,7 +9339,7 @@ impl App {
         let written = self.save_push_comments(previous)?;
         Ok(changed
             .into_iter()
-            .map(|(id, key)| self.review_comment_id_after_push(&key, id))
+            .map(|(id, key)| self.review_comment_id_after_save(&key, id))
             .filter(|id| written.as_ref().is_none_or(|ids| ids.contains(id)))
             .collect())
     }
@@ -9358,7 +9373,7 @@ impl App {
         Ok(changed)
     }
 
-    fn review_comment_id_after_push(&self, local_key: &str, previous_id: u64) -> u64 {
+    fn review_comment_id_after_save(&self, local_key: &str, previous_id: u64) -> u64 {
         if local_key.is_empty()
             || self
                 .review_comments
@@ -9388,7 +9403,39 @@ impl App {
         result
     }
 
-    pub(crate) fn upsert_provider_review_comment(&mut self, mut comment: ReviewComment) -> u64 {
+    pub(crate) fn upsert_provider_review_comment(
+        &mut self,
+        comment: ReviewComment,
+    ) -> anyhow::Result<u64> {
+        let result = self.try_upsert_provider_review_comment(comment.clone());
+        if result.is_err() && self.reconcile_review_save(true) {
+            return self.try_upsert_provider_review_comment(comment);
+        }
+        result
+    }
+
+    fn try_upsert_provider_review_comment(
+        &mut self,
+        comment: ReviewComment,
+    ) -> anyhow::Result<u64> {
+        use anyhow::Context as _;
+
+        let previous = self.review_comments.clone();
+        let next_id = self.review_next_comment_id;
+        let index = self.merge_provider_review_comment(comment);
+        let merged = &self.review_comments[index];
+        let (id, local_key) = (merged.id, merged.local_key.clone());
+        // Keep a failed import out of later saves, including saves on quit.
+        if let Err(error) = self.try_persist_review_session(&[]) {
+            self.review_comments = previous;
+            self.review_next_comment_id = next_id;
+            return Err(error).context("Save pulled review comment");
+        }
+        self.touch_review_state();
+        Ok(self.review_comment_id_after_save(&local_key, id))
+    }
+
+    fn merge_provider_review_comment(&mut self, mut comment: ReviewComment) -> usize {
         let incoming_thread = comment.provider.as_ref().and_then(|provider| {
             Some((
                 provider.provider.clone(),
@@ -9430,7 +9477,7 @@ impl App {
             )
         });
         if let Some(provider_comment_id) = provider_comment_id {
-            if let Some(existing) = self.review_comments.iter_mut().find(|existing| {
+            if let Some(index) = self.review_comments.iter().position(|existing| {
                 existing.provider.as_ref().map(|provider| {
                     (
                         provider.provider.clone(),
@@ -9441,7 +9488,7 @@ impl App {
                     )
                 }) == Some(provider_comment_id.clone())
             }) {
-                let id = existing.id;
+                let existing = &mut self.review_comments[index];
                 let local_resolution_change = existing.provider.as_ref().is_some_and(|provider| {
                     provider.resolved_dirty
                         || provider
@@ -9467,11 +9514,9 @@ impl App {
                                 .is_some_and(|remote| remote != existing.resolved);
                         }
                     }
-                    self.touch_review_state();
-                    self.persist_review_session();
-                    return id;
+                    return index;
                 }
-                comment.id = id;
+                comment.id = existing.id;
                 comment.local_key.clone_from(&existing.local_key);
                 if existing.anchor.snapshot.is_some() {
                     comment
@@ -9491,18 +9536,14 @@ impl App {
                     }
                 }
                 *existing = comment;
-                self.touch_review_state();
-                self.persist_review_session();
-                return id;
+                return index;
             }
         }
         let id = self.review_next_comment_id;
         self.review_next_comment_id = self.review_next_comment_id.saturating_add(1);
         comment.id = id;
         self.review_comments.push(comment);
-        self.touch_review_state();
-        self.persist_review_session();
-        id
+        self.review_comments.len() - 1
     }
 
     pub fn apply_review_comments_from_cli(&mut self, data: &str) -> Result<Vec<u64>, String> {
@@ -11932,7 +11973,7 @@ mod tests {
         incoming.provider.as_mut().unwrap().thread_id = Some("thread-1".to_string());
         incoming.provider.as_mut().unwrap().thread_resolved = Some(false);
 
-        assert_eq!(app.upsert_provider_review_comment(incoming), 1);
+        assert_eq!(app.upsert_provider_review_comment(incoming).unwrap(), 1);
         assert!(app.review_comments[0].resolved);
         let provider = app.review_comments[0].provider.as_ref().unwrap();
         assert_eq!(provider.thread_id.as_deref(), Some("thread-1"));
@@ -11958,7 +11999,7 @@ mod tests {
         incoming.provider.as_mut().unwrap().thread_id = Some("thread-1".to_string());
         incoming.provider.as_mut().unwrap().thread_resolved = Some(true);
 
-        assert_eq!(app.upsert_provider_review_comment(incoming), 1);
+        assert_eq!(app.upsert_provider_review_comment(incoming).unwrap(), 1);
         assert!(app.review_comments[0].resolved);
         assert!(
             !app.review_comments[0]
@@ -11985,7 +12026,7 @@ mod tests {
         incoming.provider = Some(provider_link("clean"));
         incoming.provider.as_mut().unwrap().api_kind = "issue".to_string();
 
-        assert_eq!(app.upsert_provider_review_comment(incoming), 1);
+        assert_eq!(app.upsert_provider_review_comment(incoming).unwrap(), 1);
         assert!(app.review_comments[0].resolved);
         assert_eq!(app.review_comments[0].body, "remote body");
         assert!(
@@ -13336,6 +13377,68 @@ mod tests {
     }
 
     #[test]
+    fn failed_pull_retry_keeps_unreadable_sibling_and_discards_unsaved_import() {
+        let base = temp_path("pull-retry-unreadable");
+        let mut app = persistent_test_app(&base);
+        app.enable_review_mode();
+        let unreadable = add_line_comment(&mut app, "Unreadable sibling");
+        let path = app.review_db_path.clone().unwrap();
+        let db = App::review_db(&path).unwrap();
+        make_unreadable(&app, unreadable as i64);
+        let before = stored_row(&app, unreadable as i64);
+        db.execute_batch(
+            "CREATE TRIGGER fault BEFORE INSERT ON comments
+             BEGIN SELECT RAISE(ABORT, 'pull retry fault'); END;",
+        )
+        .unwrap();
+
+        let mut incoming = line_comment();
+        incoming.provider = Some(provider_link("clean"));
+        let error = app
+            .upsert_provider_review_comment(incoming.clone())
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("pull retry fault"),
+            "{error:#}"
+        );
+        assert!(app.review_comments.is_empty());
+
+        db.execute_batch("DROP TRIGGER fault;").unwrap();
+        app.save_review_for_switch().unwrap();
+        assert_eq!(stored_row(&app, unreadable as i64), before);
+        assert!(live_comments(&base).is_empty());
+        assert_ne!(
+            app.upsert_provider_review_comment(incoming).unwrap(),
+            unreadable
+        );
+        assert_eq!(app.review_comments.len(), 1);
+        assert_eq!(stored_row(&app, unreadable as i64), before);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn pull_reapplies_import_after_another_session_saves_the_inherited_review() {
+        let base = temp_path("pull-retry-inherited");
+        let (mut writer, mut stale) = inherited_review(&base);
+        assert!(writer
+            .set_review_comment_resolved_from_cli(1, true)
+            .unwrap());
+
+        let mut incoming = line_comment();
+        incoming.body = "Provider comment".to_string();
+        incoming.provider = Some(provider_link("clean"));
+        let id = stale.upsert_provider_review_comment(incoming).unwrap();
+
+        let mut reopened = persistent_test_app(&base);
+        reopened.load_review_mode();
+        assert_eq!(reopened.review_comments.len(), 3);
+        assert!(reopened.review_comments[0].resolved);
+        assert_eq!(reopened.review_comments[2].id, id);
+        assert_eq!(reopened.review_comments[2].body, "Provider comment");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
     fn pending_reply_refreshes_remote_thread_state_without_losing_local_toggle() {
         let mut app = test_app();
         let mut parent = line_comment();
@@ -13353,7 +13456,7 @@ mod tests {
         let mut incoming = parent;
         incoming.resolved = true;
         incoming.provider.as_mut().unwrap().thread_resolved = Some(true);
-        app.upsert_provider_review_comment(incoming);
+        app.upsert_provider_review_comment(incoming).unwrap();
         let reply = app
             .review_comments
             .iter()
@@ -13373,7 +13476,7 @@ mod tests {
         let mut incoming = app.review_comments[0].clone();
         incoming.resolved = true;
         incoming.provider.as_mut().unwrap().thread_resolved = Some(true);
-        app.upsert_provider_review_comment(incoming);
+        app.upsert_provider_review_comment(incoming).unwrap();
         let reply = app
             .review_comments
             .iter()
@@ -13421,7 +13524,7 @@ mod tests {
             .clone();
         incoming.id = 0;
         incoming.body = "Reply from GitHub".to_string();
-        let pulled_id = app.upsert_provider_review_comment(incoming);
+        let pulled_id = app.upsert_provider_review_comment(incoming).unwrap();
 
         assert_eq!(pulled_id, reply_id);
         assert_eq!(app.review_comments.len(), 2);
@@ -13449,7 +13552,7 @@ mod tests {
         incoming.provider.as_mut().unwrap().thread_id = Some("thread-1".to_string());
         incoming.provider.as_mut().unwrap().thread_resolved = Some(true);
 
-        assert_eq!(app.upsert_provider_review_comment(incoming), 1);
+        assert_eq!(app.upsert_provider_review_comment(incoming).unwrap(), 1);
         assert!(app.review_comments[0].resolved);
         let provider = app.review_comments[0].provider.as_ref().unwrap();
         assert_eq!(provider.thread_resolved, Some(true));
@@ -13473,7 +13576,7 @@ mod tests {
         incoming.provider.as_mut().unwrap().thread_id = Some("thread-1".to_string());
         incoming.provider.as_mut().unwrap().thread_resolved = Some(false);
 
-        assert_eq!(app.upsert_provider_review_comment(incoming), 1);
+        assert_eq!(app.upsert_provider_review_comment(incoming).unwrap(), 1);
         assert!(app.review_comments[0].resolved);
         assert_eq!(
             app.review_comments[0]
@@ -13502,7 +13605,7 @@ mod tests {
         incoming.provider.as_mut().unwrap().thread_id = Some("thread-1".to_string());
         incoming.provider.as_mut().unwrap().thread_resolved = Some(true);
 
-        assert_eq!(app.upsert_provider_review_comment(incoming), 1);
+        assert_eq!(app.upsert_provider_review_comment(incoming).unwrap(), 1);
         assert_eq!(app.review_comments[0].body, "local edit");
         assert!(app.review_comments[0].resolved);
         let provider = app.review_comments[0].provider.as_ref().unwrap();
@@ -13522,7 +13625,7 @@ mod tests {
         remote.body = "remote old body".to_string();
         remote.provider = Some(provider_link("clean"));
 
-        let id = app.upsert_provider_review_comment(remote);
+        let id = app.upsert_provider_review_comment(remote).unwrap();
 
         assert_eq!(id, 1);
         assert_eq!(app.review_comments[0].body, "local edit");
@@ -13548,7 +13651,7 @@ mod tests {
         remote.deleted = false;
         remote.provider = Some(provider_link("clean"));
 
-        let id = app.upsert_provider_review_comment(remote);
+        let id = app.upsert_provider_review_comment(remote).unwrap();
 
         assert_eq!(id, 1);
         assert!(app.review_comments[0].deleted);
