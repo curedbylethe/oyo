@@ -202,7 +202,8 @@ impl RemoteReviewContext {
                 && match comment.provider.as_ref() {
                     None => !comment.deleted && comment.in_reply_to.is_none(),
                     Some(provider) if provider.comment_id.is_empty() => !comment.deleted,
-                    Some(provider) => comment.deleted || provider.sync_state == "dirty",
+                    Some(provider) if comment.deleted => provider.sync_state == "deleted",
+                    Some(provider) => provider.sync_state == "dirty",
                 };
             let resolution_pending = !comment.deleted
                 && comment.provider.as_ref().is_some_and(|provider| {

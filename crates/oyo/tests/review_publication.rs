@@ -135,6 +135,14 @@ case "$*" in
             *) comment 99 posted ;;
         esac
         ;;
+    "api --hostname github.com -X DELETE "*)
+        if [ -f deletes ]; then
+            printf '%s\n' "$*" >> deletes
+            echo 'gh: Not found (HTTP 404)' >&2
+            exit 1
+        fi
+        printf '%s\n' "$*" >> deletes
+        ;;
     "api --hostname github.com -X PATCH "*)
         cat >> patches
         comment 99 patched
@@ -715,6 +723,64 @@ fn mixed_acceptance_and_rejection_keep_successful_receipt() {
     assert_eq!(next["created"], 0, "{next}");
     assert_eq!(next["changedComments"], serde_json::json!([]), "{next}");
     assert_eq!(review.posts().lines().count(), 1);
+}
+
+#[test]
+fn accepted_delete_keeps_the_tombstone_and_clears_its_pending_state() {
+    let review = Review::new();
+    review.add("draft");
+    assert_eq!(review.push("7")["created"], 1);
+    let db = Connection::open(review.db_path()).unwrap();
+    db.execute_batch(
+        "UPDATE comments
+         SET comment_json = json_set(comment_json, '$.deleted', json('true'), '$.provider.syncState', 'deleted')
+         WHERE review_key LIKE 'pr:%';
+         CREATE TRIGGER fault BEFORE UPDATE ON comments
+         WHEN json_extract(NEW.comment_json, '$.deleted') = 1
+              AND json_extract(NEW.comment_json, '$.provider.syncState') = 'clean'
+         BEGIN SELECT RAISE(ABORT, 'delete receipt fault'); END;"
+    ).unwrap();
+    let failed = review.push("7");
+    assert_eq!(failed["ok"], false, "{failed}");
+    assert_eq!(failed["deleted"], 1, "{failed}");
+    assert_eq!(failed["changedComments"], serde_json::json!([]), "{failed}");
+    assert!(
+        failed["errors"]
+            .to_string()
+            .contains("Provider accepted delete for comment 1"),
+        "{failed}"
+    );
+    db.execute_batch("DROP TRIGGER fault").unwrap();
+
+    let retried = review.push("7");
+    assert_eq!(retried["ok"], true, "{retried}");
+    assert_eq!(retried["deleted"], 1, "{retried}");
+    assert_eq!(
+        retried["changedComments"],
+        serde_json::json!([1]),
+        "{retried}"
+    );
+    let tombstone: String = db
+        .query_row(
+            "SELECT comment_json FROM comments WHERE review_key LIKE 'pr:%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let tombstone: Value = serde_json::from_str(&tombstone).unwrap();
+    assert_eq!(tombstone["deleted"], true);
+    assert_eq!(tombstone["provider"]["syncState"], "clean");
+
+    let done = review.push("7");
+    assert_eq!(done["deleted"], 0, "{done}");
+    assert_eq!(done["changedComments"], serde_json::json!([]), "{done}");
+    assert_eq!(
+        fs::read_to_string(review.dir.join("deletes"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
 }
 
 #[test]

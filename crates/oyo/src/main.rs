@@ -6142,6 +6142,9 @@ where
                 continue;
             }
             if comment.deleted {
+                if provider.sync_state != "deleted" {
+                    continue;
+                }
                 if let Err(error) = ops.delete(provider) {
                     remote_sync::report_write_failure(
                         &format!("delete comment {}", comment.id),
@@ -11429,6 +11432,7 @@ mod tests {
             provider.repo = "group/sub/repo".to_string();
             provider.pr_number = 1;
             provider.comment_id = "30".to_string();
+            provider.sync_state = "deleted".to_string();
         }
 
         let mut resolve = sync_comment(5, "review", Some("thread-4"), Some(false), true);

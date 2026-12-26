@@ -551,7 +551,7 @@ For your comments, push can:
 
 With persistent review storage, pushes that share the same review database also share a publication journal. A later pull or push recovers a recorded comment or reply if saving the review failed. If a pull overlaps a post to the same review, try pulling again once the push finishes. If the journal cannot confirm whether the provider accepted a post, pull and inspect the provider before retrying. Oyo blocks automatic reposts in this case.
 
-A rejected write, uncertain provider outcome, or failed local save makes push exit nonzero. JSON output sets `ok` to `false` and lists the failures in `errors`. Operation counts include confirmed provider writes even when their local receipts cannot be saved. `changedComments` lists locally saved changes from the push outcome. If the provider accepted a write and local storage failed, or if the provider outcome is uncertain, pull and inspect the provider before retrying.
+A rejected write, uncertain provider outcome, or failed local save makes push exit nonzero. JSON output sets `ok` to `false` and lists the failures in `errors`. Operation counts include confirmed provider outcomes even when their local receipts cannot be saved. `changedComments` lists locally saved changes from the push outcome. If the provider accepted a write and local storage failed, or if the provider outcome is uncertain, pull and inspect the provider before retrying.
 
 Resolve changes are sent once per review thread. Forgejo has no review-thread resolve endpoint. A Forgejo resolve attempt produces a warning and does not block other push changes. Pull request conversation comments and local-only comments keep their resolved state locally because they have no provider review thread.
 

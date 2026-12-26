@@ -335,7 +335,12 @@ pub(crate) fn merge_review_comment_receipt(
         return false;
     }
     if current.deleted {
-        provider.sync_state = "deleted".to_owned();
+        provider.sync_state = if submitted.deleted {
+            "clean"
+        } else {
+            "deleted"
+        }
+        .to_owned();
     } else if current.body != submitted.body {
         provider.sync_state = "dirty".to_owned();
     }
@@ -7737,6 +7742,10 @@ impl App {
     }
 
     pub(crate) fn save_review_for_switch(&mut self) -> anyhow::Result<()> {
+        self.save_review_session().map(drop)
+    }
+
+    fn save_review_session(&mut self) -> anyhow::Result<Option<BTreeSet<u64>>> {
         let result = self.try_persist_review_session(&[]);
         if result.is_err()
             && (self.move_changes_onto_stored_review() || self.set_aside_unreadable_comments())
@@ -8005,11 +8014,14 @@ impl App {
         }
     }
 
-    fn try_persist_review_session(&mut self, require_live: &[usize]) -> anyhow::Result<()> {
+    fn try_persist_review_session(
+        &mut self,
+        require_live: &[usize],
+    ) -> anyhow::Result<Option<BTreeSet<u64>>> {
         use anyhow::Context as _;
 
         if !self.review_mode || !self.review_persist_enabled {
-            return Ok(());
+            return Ok(None);
         }
         let result = self
             .review_db_path
@@ -8017,6 +8029,7 @@ impl App {
             .context("Review storage is unavailable")
             .and_then(|path| {
                 self.write_review_session(&path, require_live)
+                    .map(Some)
                     .map_err(|error| {
                         anyhow::anyhow!(
                             "Unable to save review database {}: {error:#}",
@@ -8028,7 +8041,11 @@ impl App {
         result
     }
 
-    fn write_review_session(&mut self, path: &Path, require_live: &[usize]) -> anyhow::Result<()> {
+    fn write_review_session(
+        &mut self,
+        path: &Path,
+        require_live: &[usize],
+    ) -> anyhow::Result<BTreeSet<u64>> {
         use anyhow::Context as _;
 
         let mut conn = Self::review_db(path).context("open review database")?;
@@ -8073,7 +8090,10 @@ impl App {
         let importing = self.review_snapshot_pending
             && (!require_live.is_empty() || self.review_comments != self.review_session_baseline);
         if self.review_snapshot_pending && !importing {
-            return tx.commit().context("commit review transaction");
+            return tx
+                .commit()
+                .context("commit review transaction")
+                .map(|()| BTreeSet::new());
         }
         // Apply transaction-time merges to the live session only after commit.
         let mut comments = self.review_comments.clone();
@@ -8336,6 +8356,7 @@ impl App {
             );
         }
 
+        let mut written = BTreeSet::new();
         for id in removed_ids {
             if db_tombstones.contains_key(&id) {
                 continue;
@@ -8355,6 +8376,8 @@ impl App {
                     )
                     .with_context(|| format!("verify deletion of review comment {id}"))?;
                 anyhow::ensure!(!exists, "Review comment {id} was not deleted");
+            } else {
+                written.insert(id);
             }
         }
         for index in changed_indices {
@@ -8364,6 +8387,12 @@ impl App {
                 "Review comment {} cannot be read and was not replaced",
                 comment.id
             );
+            let stored = db_live
+                .get(&comment.id)
+                .or_else(|| db_tombstones.get(&comment.id));
+            if stored == Some(comment) {
+                continue;
+            }
             let comment_json = serde_json::to_string(comment)
                 .with_context(|| format!("serialize review comment {}", comment.id))?;
             let affected = tx
@@ -8386,6 +8415,7 @@ impl App {
                 "Review comment {} was not written",
                 comment.id
             );
+            written.insert(comment.id);
         }
         tx.commit().context("commit review transaction")?;
         self.review_snapshot_pending = false;
@@ -8402,7 +8432,7 @@ impl App {
         self.review_next_comment_id = self.next_review_comment_id();
         self.review_db_stamp = review_db_stamp(path);
         self.last_review_db_check = Instant::now();
-        Ok(())
+        Ok(written)
     }
 
     pub(crate) fn maybe_watch_reload_review_state(&mut self) -> bool {
@@ -9220,21 +9250,17 @@ impl App {
         let previous = self.review_comments.clone();
         let current = &mut self.review_comments[index];
         if !merge_review_comment_receipt(current, submitted, provider)
-            || (*current == previous[index] && !(submitted.deleted && current.deleted))
+            || *current == previous[index]
         {
             return Ok(None);
         }
         let id = current.id;
-        if submitted.deleted && current.deleted {
-            self.review_comments.remove(index);
-        }
-        self.save_push_comments(previous)?;
-        Ok(Some(
-            self.review_comments
-                .iter()
-                .find(|comment| comment.local_key == submitted.local_key)
-                .map_or(id, |comment| comment.id),
-        ))
+        let written = self.save_push_comments(previous)?;
+        let id = self.review_comment_id_after_push(&submitted.local_key, id);
+        Ok(written
+            .as_ref()
+            .is_none_or(|ids| ids.contains(&id))
+            .then_some(id))
     }
 
     pub(crate) fn mark_review_thread_synced(
@@ -9276,13 +9302,18 @@ impl App {
         }
         for (comment, before) in self.review_comments.iter().zip(&previous) {
             if comment != before {
-                changed.push(comment.id);
+                changed.push((comment.id, comment.local_key.clone()));
             }
         }
-        if !changed.is_empty() {
-            self.save_push_comments(previous)?;
+        if changed.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(changed)
+        let written = self.save_push_comments(previous)?;
+        Ok(changed
+            .into_iter()
+            .map(|(id, key)| self.review_comment_id_after_push(&key, id))
+            .filter(|id| written.as_ref().is_none_or(|ids| ids.contains(id)))
+            .collect())
     }
 
     pub(crate) fn canonicalize_review_provider_repo(
@@ -9311,19 +9342,29 @@ impl App {
         Ok(changed)
     }
 
-    fn save_push_comments(&mut self, previous: Vec<ReviewComment>) -> anyhow::Result<()> {
+    fn review_comment_id_after_push(&self, local_key: &str, previous_id: u64) -> u64 {
+        if local_key.is_empty() {
+            return previous_id;
+        }
+        self.review_comments
+            .iter()
+            .find(|comment| comment.local_key == local_key)
+            .map_or(previous_id, |comment| comment.id)
+    }
+
+    fn save_push_comments(
+        &mut self,
+        previous: Vec<ReviewComment>,
+    ) -> anyhow::Result<Option<BTreeSet<u64>>> {
         let baseline = self.review_session_baseline.clone();
-        if let Err(error) = self.save_review_for_switch() {
-            // A failed receipt must not make a later sibling write fail on the same row.
-            // If reconciliation reloaded the session, keep its rebased edits in memory.
-            if self.review_session_baseline == baseline {
-                self.review_comments = previous;
-            }
-            self.touch_review_state();
-            return Err(error);
+        let result = self.save_review_session();
+        // Keep a failed receipt out of the next sibling's transaction. If the
+        // session was reloaded during reconciliation, keep its rebased edits.
+        if result.is_err() && self.review_session_baseline == baseline {
+            self.review_comments = previous;
         }
         self.touch_review_state();
-        Ok(())
+        result
     }
 
     pub(crate) fn upsert_provider_review_comment(&mut self, mut comment: ReviewComment) -> u64 {
@@ -13176,6 +13217,39 @@ mod tests {
             .unwrap()
             .iter()
             .all(|comment| comment.id != reply_id));
+    }
+
+    #[test]
+    fn concurrent_delete_receipts_count_only_the_committed_change() {
+        let base = temp_path("delete-receipt-no-op");
+        let mut first = persistent_test_app(&base);
+        first.enable_review_mode();
+        let id = add_line_comment(&mut first, "published draft");
+        let draft = first.review_comments[0].clone();
+        assert_eq!(
+            first
+                .apply_review_comment_receipt(&draft, provider_link("clean"))
+                .unwrap(),
+            Some(id)
+        );
+        assert!(first.remove_review_comment_from_cli(id).unwrap());
+        let mut second = persistent_test_app(&base);
+        second.load_review_mode();
+        let deleted = first.review_comments[0].clone();
+        let provider = deleted.provider.clone().unwrap();
+        assert_eq!(
+            first
+                .apply_review_comment_receipt(&deleted, provider.clone())
+                .unwrap(),
+            Some(id)
+        );
+        assert_eq!(
+            second
+                .apply_review_comment_receipt(&deleted, provider)
+                .unwrap(),
+            None
+        );
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]
