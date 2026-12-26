@@ -437,6 +437,7 @@ pub(crate) fn prepare_traditional_push(app: &mut App, pr: &ProviderPr) -> Result
         return Ok(push);
     };
     let mut stale = std::collections::BTreeSet::new();
+    let mut recovered = std::collections::BTreeSet::new();
     for (submitted, provider) in journal
         .receipts(&push.destination)
         .context("Read publication receipts")?
@@ -456,38 +457,58 @@ pub(crate) fn prepare_traditional_push(app: &mut App, pr: &ProviderPr) -> Result
         ) {
             continue;
         }
-        let pending_thread = provider.thread_id.as_ref().filter(|_| {
-            !current.deleted
-                && provider.api_kind == "review"
-                && provider
-                    .thread_resolved
-                    .is_some_and(|resolved| resolved != current.resolved)
-        });
-        if current.deleted || current.body != submitted.body || pending_thread.is_some() {
-            if !journal.pending_state_matches(current)? {
-                stale.insert(current.local_key.clone());
-                push.warnings.push(format!(
-                    "Comment {} changed during this push. Reload the review and push again to recover it.",
-                    current.id
-                ));
-                continue;
-            }
-            push.replayed.insert(
-                current.local_key.clone(),
-                ReplayedDraft {
-                    comment: current.clone(),
-                    pending_thread: pending_thread.cloned(),
-                },
-            );
+        let has_pending_change = current.deleted
+            || current.body != submitted.body
+            || pending_replayed_thread(current, &provider).is_some();
+        if has_pending_change && !journal.pending_state_matches(current)? {
+            stale.insert(current.local_key.clone());
+            push.warnings.push(format!(
+                "Comment {} changed during this push. Reload the review and push again to recover it.",
+                current.id
+            ));
+            continue;
         }
         apply_recovered_receipt(app, &submitted, provider)?;
+        recovered.insert(current.local_key.clone());
     }
     push.comments = app
         .review_comments_for_sync()
         .context("Save review draft identities before pushing")?;
     push.comments
         .retain(|comment| !stale.contains(&comment.local_key));
+    // Saving a receipt can reconcile an edit made after we loaded the review.
+    // Check the resulting draft again at dispatch before publishing that edit.
+    for comment in push
+        .comments
+        .iter()
+        .filter(|comment| recovered.contains(&comment.local_key))
+    {
+        push.replayed.insert(
+            comment.local_key.clone(),
+            ReplayedDraft {
+                comment: comment.clone(),
+                pending_thread: comment
+                    .provider
+                    .as_ref()
+                    .and_then(|provider| pending_replayed_thread(comment, provider))
+                    .cloned(),
+            },
+        );
+    }
     Ok(push)
+}
+
+fn pending_replayed_thread<'a>(
+    comment: &ReviewComment,
+    provider: &'a ReviewProviderComment,
+) -> Option<&'a String> {
+    provider.thread_id.as_ref().filter(|_| {
+        !comment.deleted
+            && provider.api_kind == "review"
+            && provider
+                .thread_resolved
+                .is_some_and(|resolved| resolved != comment.resolved)
+    })
 }
 
 pub(crate) fn push_traditional(

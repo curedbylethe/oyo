@@ -58,7 +58,7 @@ comment() {
 }
 wait_for_finish() {
     for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-        [ -f finish ] && break
+        [ -f "${1:-finish}" ] && break
         sleep 1
     done
 }
@@ -68,10 +68,10 @@ case "$*" in
         printf '{"number":%s,"title":"Test","url":"https://github.com/owner/repo/pull/%s","baseRefName":"main","headRefName":"feature","baseRefOid":"%s","headRefOid":"%s"}\n' "$TEST_PR" "$TEST_PR" "$TEST_BASE" "$TEST_HEAD"
         ;;
     "api user "*)
-        if [ "${TEST_WAIT_FOR_USER:-}" = yes ]; then
-            touch waiting_user
-            wait_for_finish
-        fi
+        case "${TEST_WAIT_FOR_USER:-}" in
+            yes) touch waiting_user; wait_for_finish ;;
+            separate) touch waiting_user; wait_for_finish release_user ;;
+        esac
         echo '{"login":"me"}'
         ;;
     "api --hostname github.com repos/owner/repo/pulls/7/files?"*)
@@ -205,6 +205,11 @@ esac
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        self.wait_for_marker(marker);
+        child
+    }
+
+    fn wait_for_marker(&self, marker: &str) {
         let deadline = Instant::now() + Duration::from_secs(15);
         let marker = self.dir.join(marker);
         while !marker.is_file() && Instant::now() < deadline {
@@ -212,9 +217,9 @@ esac
         }
         assert!(
             marker.is_file(),
-            "The first {action} never reached its pause point"
+            "The command did not reach {}",
+            marker.display()
         );
-        child
     }
 
     fn finish_delayed(&self, child: Child) -> Value {
@@ -476,6 +481,61 @@ fn replay_rechecks_draft_after_an_earlier_provider_request() {
         .contains("changed during this push"));
     let patches = fs::read_to_string(review.dir.join("patches")).unwrap();
     assert_eq!(patches, r#"{"body":"new"}"#);
+}
+
+#[test]
+fn replay_rechecks_an_edit_discovered_during_receipt_save() {
+    let review = Review::new();
+    review.add("reject");
+    review.add("original");
+    let pulled = Review::json(review.command(7, &["pull", "--pr", "7"]).output().unwrap());
+    review.set_save_failure(true);
+    assert_eq!(review.push("7")["created"], 1);
+    review.set_save_failure(false);
+    fs::remove_file(review.dir.join("posts")).unwrap();
+
+    let db = Connection::open(review.db_path()).unwrap();
+    let review_key = pulled["reviewKey"].as_str().unwrap();
+    let edit = |old: &str, new: &str| {
+        assert_eq!(
+            db.execute(
+                "UPDATE comments SET comment_json = json_set(comment_json, '$.body', ?1)
+             WHERE review_key = ?2 AND json_extract(comment_json, '$.body') = ?3",
+                rusqlite::params![new, review_key, old],
+            )
+            .unwrap(),
+            1
+        );
+    };
+    edit("reject", "blocker");
+    let first = review
+        .command(7, &["push", "--pr", "7"])
+        .env("TEST_WAIT_FOR_USER", "separate")
+        .env("TEST_SLOW_BODY", "blocker")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    review.wait_for_marker("waiting_user");
+    edit("original", "reconciled");
+    fs::write(review.dir.join("release_user"), "").unwrap();
+    review.wait_for_marker("posts");
+    edit("reconciled", "newest");
+    let second = review.push("7");
+    let first = review.finish_delayed(first);
+
+    assert_eq!(second["updated"], 1, "{second}");
+    assert_eq!(first["updated"], 0, "{first}");
+    assert!(
+        first["errors"]
+            .to_string()
+            .contains("changed during this push"),
+        "{first}"
+    );
+    assert_eq!(
+        fs::read_to_string(review.dir.join("patches")).unwrap(),
+        r#"{"body":"newest"}"#
+    );
 }
 
 #[test]
