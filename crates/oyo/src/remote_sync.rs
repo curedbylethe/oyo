@@ -295,7 +295,11 @@ pub(crate) fn prepare_provider_import(
     // A provider can expose the new comment before its POST returns a receipt.
     // Keep publication out of the replay and import window for this destination.
     let guard = journal.lock(&destination, true)?;
-    journal.recover_for_app(app, &destination)?;
+    let receipts = journal.receipts(&destination)?;
+    app.load_missing_receipt_drafts(&journal.review_db, &receipts)?;
+    for (submitted, provider) in receipts {
+        app.apply_review_comment_receipt(&submitted, provider);
+    }
     Ok(Some(guard))
 }
 

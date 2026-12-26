@@ -167,9 +167,9 @@ esac
         command
     }
 
-    fn start_delayed_push(&self, env_var: &str, value: &str, marker: &str) -> Child {
+    fn start_delayed(&self, action: &str, env_var: &str, value: &str, marker: &str) -> Child {
         let child = self
-            .command(7, &["push"])
+            .command(7, &[action])
             .env(env_var, value)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -182,12 +182,12 @@ esac
         }
         assert!(
             marker.is_file(),
-            "The first push never reached its pause point"
+            "The first {action} never reached its pause point"
         );
         child
     }
 
-    fn finish_delayed_push(&self, child: Child) -> Value {
+    fn finish_delayed(&self, child: Child) -> Value {
         fs::write(self.dir.join("finish"), "").unwrap();
         Self::json(child.wait_with_output().unwrap())
     }
@@ -297,10 +297,10 @@ fn pull_replays_receipt_before_importing_the_published_comment() {
 fn pull_cannot_import_a_post_during_its_publication_window() {
     let review = Review::new();
     review.add("draft");
-    let push = review.start_delayed_push("TEST_SLOW_BODY", "draft", "posts");
+    let push = review.start_delayed("push", "TEST_SLOW_BODY", "draft", "posts");
     fs::write(review.dir.join("expose_post"), "").unwrap();
     let concurrent_pull = review.command(7, &["pull", "--pr", "7"]).output().unwrap();
-    let pushed = review.finish_delayed_push(push);
+    let pushed = review.finish_delayed(push);
     assert_eq!(pushed["created"], 1, "{pushed}");
     assert!(!concurrent_pull.status.success(), "{concurrent_pull:?}");
     assert!(
@@ -325,9 +325,9 @@ fn pull_cannot_import_a_post_during_its_publication_window() {
 fn overlapping_pushes_post_once() {
     let review = Review::new();
     review.add("draft");
-    let first = review.start_delayed_push("TEST_SLOW_BODY", "draft", "posts");
+    let first = review.start_delayed("push", "TEST_SLOW_BODY", "draft", "posts");
     let second = Review::json(review.command(7, &["push"]).output().unwrap());
-    let first = review.finish_delayed_push(first);
+    let first = review.finish_delayed(first);
     assert_eq!(first["created"], 1);
     assert_eq!(second["created"], 0);
     assert!(second["warnings"].to_string().contains("uncertain"));
@@ -339,7 +339,7 @@ fn older_push_cannot_overwrite_a_newer_publication_receipt() {
     let review = Review::new();
     review.add("blocker");
     review.add("old");
-    let first = review.start_delayed_push("TEST_SLOW_BODY", "blocker", "posts");
+    let first = review.start_delayed("push", "TEST_SLOW_BODY", "blocker", "posts");
     Review::json(
         review
             .command(7, &["comment", "edit", "2", "--body", "new"])
@@ -347,7 +347,7 @@ fn older_push_cannot_overwrite_a_newer_publication_receipt() {
             .unwrap(),
     );
     let second = review.push("7");
-    let first = review.finish_delayed_push(first);
+    let first = review.finish_delayed(first);
 
     assert_eq!(second["created"], 1, "{second}");
     assert_eq!(first["created"], 1, "{first}");
@@ -362,7 +362,7 @@ fn older_push_cannot_overwrite_a_newer_publication_receipt() {
 fn initial_replay_cannot_publish_from_an_outdated_worker_snapshot() {
     let review = Review::new();
     review.add("old");
-    let first = review.start_delayed_push("TEST_WAIT_FOR_USER", "yes", "waiting_user");
+    let first = review.start_delayed("push", "TEST_WAIT_FOR_USER", "yes", "waiting_user");
     Review::json(
         review
             .command(7, &["comment", "edit", "1", "--body", "new"])
@@ -370,7 +370,7 @@ fn initial_replay_cannot_publish_from_an_outdated_worker_snapshot() {
             .unwrap(),
     );
     let second = review.push("7");
-    let first = review.finish_delayed_push(first);
+    let first = review.finish_delayed(first);
 
     assert_eq!(second["created"], 1, "{second}");
     assert_eq!(first["updated"], 0, "{first}");
@@ -398,7 +398,7 @@ fn replay_rechecks_draft_after_an_earlier_provider_request() {
         );
     }
     fs::remove_file(review.dir.join("posts")).unwrap();
-    let first = review.start_delayed_push("TEST_SLOW_BODY", "blocker", "posts");
+    let first = review.start_delayed("push", "TEST_SLOW_BODY", "blocker", "posts");
     Review::json(
         review
             .command(7, &["comment", "edit", "2", "--body", "new"])
@@ -406,7 +406,7 @@ fn replay_rechecks_draft_after_an_earlier_provider_request() {
             .unwrap(),
     );
     let second = review.push("7");
-    let first = review.finish_delayed_push(first);
+    let first = review.finish_delayed(first);
 
     assert_eq!(second["updated"], 1, "{second}");
     assert_eq!(first["updated"], 0, "{first}");
@@ -444,14 +444,10 @@ fn blocked_outcome_is_not_reposted_and_rejection_can_be_corrected() {
     assert_eq!(review.posts().lines().count(), 1);
 }
 
-#[test]
-fn legacy_reply_receipt_restores_thread_metadata() {
-    let review = Review::new();
-    let pulled = Review::json(review.command(7, &["pull", "--pr", "7"]).output().unwrap());
-    assert_eq!(pulled["pulled"], 1, "{pulled}");
+fn add_pr_reply(review: &Review, pulled: &Value) {
     let reply = Review::json(
         review
-            .command(7, &["comment", "reply", "1", "--body", "reply"])
+            .command(7, &["comment", "reply", "1", "--body", "draft"])
             .output()
             .unwrap(),
     );
@@ -469,7 +465,38 @@ fn legacy_reply_receipt_restores_thread_metadata() {
         )
         .unwrap();
     assert_eq!(moved, 1, "{reply}");
-    drop(db);
+}
+
+#[test]
+fn pull_started_before_a_reply_was_saved_reuses_its_publication() {
+    let review = Review::new();
+    let initial = Review::json(review.command(7, &["pull", "--pr", "7"]).output().unwrap());
+    let pull = review.start_delayed("pull", "TEST_WAIT_FOR_USER", "yes", "waiting_user");
+    add_pr_reply(&review, &initial);
+    assert_eq!(review.push("7")["created"], 1);
+    fs::write(review.dir.join("expose_post"), "").unwrap();
+    let pulled = review.finish_delayed(pull);
+    assert_eq!(pulled["reviewKey"], initial["reviewKey"]);
+    assert_eq!(pulled["pulled"], 2, "{pulled}");
+    assert_eq!(review.posts().lines().count(), 1);
+    let db = Connection::open(review.db_path()).unwrap();
+    let count: u64 = db
+        .query_row(
+            "SELECT count(*) FROM comments WHERE review_key = ?1
+         AND json_extract(comment_json, '$.provider.commentId') = '99'",
+            [initial["reviewKey"].as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn legacy_reply_receipt_restores_thread_metadata() {
+    let review = Review::new();
+    let pulled = Review::json(review.command(7, &["pull", "--pr", "7"]).output().unwrap());
+    assert_eq!(pulled["pulled"], 1, "{pulled}");
+    add_pr_reply(&review, &pulled);
     review.set_save_failure(true);
     let pushed = review.push("7");
     assert_eq!(pushed["created"], 1, "{pushed}");

@@ -9137,6 +9137,54 @@ impl App {
         comments
     }
 
+    // A pull can start before another session saves and publishes a draft.
+    // Bring only missing receipt owners into the session and its edit baseline.
+    pub(crate) fn load_missing_receipt_drafts(
+        &mut self,
+        path: &Path,
+        receipts: &[(ReviewComment, ReviewProviderComment)],
+    ) -> anyhow::Result<()> {
+        let mut missing = receipts
+            .iter()
+            .map(|(draft, _)| draft.local_key.as_str())
+            .filter(|key| !key.is_empty())
+            .collect::<FxHashSet<_>>();
+        for comment in self
+            .review_comments
+            .iter()
+            .chain(&self.review_session_baseline)
+        {
+            missing.remove(comment.local_key.as_str());
+        }
+        if missing.is_empty() || !path.try_exists()? {
+            return Ok(());
+        }
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let drafts = stored_review_comments(&conn, self.review_db_key())?
+            .into_iter()
+            .filter_map(|(_, saved)| saved)
+            .filter(|saved| missing.contains(saved.local_key.as_str()))
+            .collect::<Vec<_>>();
+        if drafts.is_empty() {
+            return Ok(());
+        }
+        let ids = drafts.iter().map(|c| c.id).collect::<FxHashSet<_>>();
+        anyhow::ensure!(
+            !self.review_snapshot_pending
+                && !self
+                    .review_comments
+                    .iter()
+                    .chain(&self.review_session_baseline)
+                    .any(|c| ids.contains(&c.id)),
+            "Review comments changed concurrently. Reload the review and try again."
+        );
+        self.review_session_baseline.extend_from_slice(&drafts);
+        self.review_comments.extend(drafts);
+        self.review_next_comment_id = self.next_review_comment_id();
+        self.touch_review_state();
+        Ok(())
+    }
+
     pub(crate) fn apply_review_comment_receipt(
         &mut self,
         submitted: &ReviewComment,
