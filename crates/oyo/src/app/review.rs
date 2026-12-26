@@ -318,11 +318,21 @@ fn publication_resolution_pending(provider: &ReviewProviderComment, resolved: bo
     }
 }
 
+fn review_deletion_acknowledged(comment: &ReviewComment) -> bool {
+    comment.deleted
+        && comment.provider.as_ref().is_some_and(|provider| {
+            !provider.comment_id.is_empty() && provider.sync_state == "clean"
+        })
+}
+
 pub(crate) fn merge_review_comment_receipt(
     current: &mut ReviewComment,
     submitted: &ReviewComment,
     mut provider: ReviewProviderComment,
 ) -> bool {
+    if review_deletion_acknowledged(current) {
+        return false;
+    }
     if submitted
         .provider
         .as_ref()
@@ -8162,12 +8172,15 @@ impl App {
         let mut reconciled_tombstones = Vec::new();
         let mut reconciled_indices = BTreeSet::new();
         for (index, comment) in comments.iter_mut().enumerate() {
-            if comment.deleted || !baseline.contains_key(&comment.id) {
+            if !baseline.contains_key(&comment.id) {
                 continue;
             }
             let Some(tombstone) = db_tombstones.get(&comment.id) else {
                 continue;
             };
+            if comment.deleted && !review_deletion_acknowledged(tombstone) {
+                continue;
+            }
             *comment = tombstone.clone();
             reconciled_indices.insert(index);
             reconciled_tombstones.push(tombstone.clone());
@@ -9325,6 +9338,9 @@ impl App {
         let previous = self.review_comments.clone();
         let mut changed = false;
         for comment in &mut self.review_comments {
+            if review_deletion_acknowledged(comment) {
+                continue;
+            }
             let Some(provider) = comment.provider.as_mut() else {
                 continue;
             };
@@ -9343,7 +9359,12 @@ impl App {
     }
 
     fn review_comment_id_after_push(&self, local_key: &str, previous_id: u64) -> u64 {
-        if local_key.is_empty() {
+        if local_key.is_empty()
+            || self
+                .review_comments
+                .iter()
+                .any(|comment| comment.id == previous_id && comment.local_key == local_key)
+        {
             return previous_id;
         }
         self.review_comments
@@ -13232,9 +13253,12 @@ mod tests {
                 .unwrap(),
             Some(id)
         );
+        let published = first.review_comments[0].clone();
         assert!(first.remove_review_comment_from_cli(id).unwrap());
         let mut second = persistent_test_app(&base);
         second.load_review_mode();
+        let mut stale = persistent_test_app(&base);
+        stale.load_review_mode();
         let deleted = first.review_comments[0].clone();
         let provider = deleted.provider.clone().unwrap();
         assert_eq!(
@@ -13249,6 +13273,19 @@ mod tests {
                 .unwrap(),
             None
         );
+        let mut late_update = provider_link("clean");
+        late_update.remote = "other-remote".to_string();
+        for app in [&mut first, &mut stale] {
+            assert_eq!(
+                app.apply_review_comment_receipt(&published, late_update.clone())
+                    .unwrap(),
+                None
+            );
+            assert!(review_deletion_acknowledged(&app.review_comments[0]));
+        }
+        let mut reopened = persistent_test_app(&base);
+        reopened.load_review_mode();
+        assert!(review_deletion_acknowledged(&reopened.review_comments[0]));
         let _ = std::fs::remove_dir_all(base);
     }
 
