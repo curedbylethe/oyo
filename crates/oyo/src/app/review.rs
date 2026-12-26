@@ -308,6 +308,16 @@ fn remap_review_editor(editor: &mut ReviewEditorState, ids: &BTreeMap<u64, u64>,
     }
 }
 
+fn publication_resolution_pending(provider: &ReviewProviderComment, resolved: bool) -> bool {
+    match provider.thread_resolved {
+        Some(remote) => remote != resolved,
+        // A newly posted inline root starts unresolved. GitHub only supplies
+        // its thread state on pull, so keep a local resolve pending until then.
+        None if provider.api_kind == "review" && provider.in_reply_to_id.is_none() => resolved,
+        None => provider.resolved_dirty,
+    }
+}
+
 pub(crate) fn merge_review_comment_receipt(
     current: &mut ReviewComment,
     submitted: &ReviewComment,
@@ -329,9 +339,7 @@ pub(crate) fn merge_review_comment_receipt(
     } else if current.body != submitted.body {
         provider.sync_state = "dirty".to_owned();
     }
-    provider.resolved_dirty = provider
-        .thread_resolved
-        .is_some_and(|remote| remote != current.resolved);
+    provider.resolved_dirty = publication_resolution_pending(&provider, current.resolved);
     if provider.sync_state == "clean" {
         current.pending_snapshot = None;
     }
@@ -371,9 +379,14 @@ fn keep_concurrent_edits(
             provider.resolved_dirty = stored.resolved_dirty;
         }
     }
-    if let (true, Some(provider), None) = (body, &mut comment.provider, &stored.provider) {
-        // Only the old body was published.
-        provider.sync_state = "dirty".to_string();
+    if let (Some(provider), None) = (&mut comment.provider, &stored.provider) {
+        if body {
+            // Only the old body was published.
+            provider.sync_state = "dirty".to_string();
+        }
+        if resolved {
+            provider.resolved_dirty = publication_resolution_pending(provider, comment.resolved);
+        }
     }
     let link = |comment: &ReviewComment| {
         comment
@@ -389,9 +402,7 @@ fn keep_concurrent_edits(
         } else if comment.body != stored.body {
             provider.sync_state = "dirty".to_string();
         }
-        provider.resolved_dirty = provider
-            .thread_resolved
-            .is_some_and(|remote| remote != comment.resolved);
+        provider.resolved_dirty = publication_resolution_pending(&provider, comment.resolved);
         comment.provider = Some(provider);
     }
     if body || resolved {
@@ -10445,6 +10456,18 @@ mod tests {
             created_at: 1,
             updated_at: 1,
         }
+    }
+
+    #[test]
+    fn concurrent_root_resolution_survives_publication_save() {
+        let base = line_comment();
+        let mut published = base.clone();
+        published.provider = Some(provider_link("clean"));
+        let mut saved = base.clone();
+        saved.resolved = true;
+        assert!(keep_concurrent_edits(&mut published, &base, &saved));
+        assert!(published.resolved);
+        assert!(published.provider.unwrap().resolved_dirty);
     }
 
     #[test]

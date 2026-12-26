@@ -76,7 +76,7 @@ case "$*" in
         ;;
     "api repos/owner/repo "*) echo '{"full_name":"owner/repo"}' ;;
     "api graphql "*)
-        echo '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T","isResolved":false,"comments":{"nodes":[{"fullDatabaseId":44}],"pageInfo":{"hasNextPage":false}}}],"pageInfo":{"hasNextPage":false}}}}}}'
+        echo '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T","isResolved":false,"comments":{"nodes":[{"fullDatabaseId":44}],"pageInfo":{"hasNextPage":false}}},{"id":"Root","isResolved":false,"comments":{"nodes":[{"fullDatabaseId":99}],"pageInfo":{"hasNextPage":false}}}],"pageInfo":{"hasNextPage":false}}}}}}'
         ;;
     "api repos/owner/repo/pulls/"*"/comments --paginate"*)
         printf '['
@@ -526,4 +526,38 @@ fn legacy_reply_receipt_restores_thread_metadata() {
     assert_eq!(reply["provider"]["inReplyToId"], "44");
     assert_eq!(reply["provider"]["threadId"], "T");
     assert_eq!(reply["provider"]["threadResolved"], false);
+}
+
+#[test]
+fn recovered_root_keeps_local_resolution_until_pull_discovers_the_thread() {
+    let review = Review::new();
+    review.add("draft");
+    review.set_save_failure(true);
+    assert_eq!(review.push("7")["created"], 1);
+    review.set_save_failure(false);
+    Review::json(
+        review
+            .command(7, &["comment", "resolve", "1"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(review.push("7")["created"], 0);
+    fs::write(review.dir.join("expose_post"), "").unwrap();
+    let pulled = Review::json(review.command(7, &["pull", "--pr", "7"]).output().unwrap());
+    let db = Connection::open(review.db_path()).unwrap();
+    let root: String = db
+        .query_row(
+            "SELECT comment_json FROM comments WHERE review_key = ?1
+         AND json_extract(comment_json, '$.provider.commentId') = '99'",
+            [pulled["reviewKey"].as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let root: Value = serde_json::from_str(&root).unwrap();
+    assert_eq!(root["provider"]["threadId"], "Root");
+    assert_eq!(root["resolved"], true, "{root}");
+    assert_eq!(root["provider"]["resolvedDirty"], true);
+    assert_eq!(review.push("7")["threadsUpdated"], 1);
+    assert_eq!(review.push("7")["threadsUpdated"], 0);
+    assert_eq!(review.posts().lines().count(), 1);
 }
