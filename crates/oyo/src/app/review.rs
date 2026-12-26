@@ -9052,13 +9052,22 @@ impl App {
         Ok(true)
     }
 
-    pub(crate) fn review_comments_for_sync(&mut self) -> Vec<ReviewComment> {
-        for comment in &mut self.review_comments {
-            if comment.local_key.is_empty() {
+    pub(crate) fn review_comments_for_sync(&mut self) -> anyhow::Result<Vec<ReviewComment>> {
+        if self
+            .review_comments
+            .iter()
+            .any(|comment| comment.local_key.is_empty())
+        {
+            let previous = self.review_comments.clone();
+            for comment in self
+                .review_comments
+                .iter_mut()
+                .filter(|comment| comment.local_key.is_empty())
+            {
                 comment.local_key = new_review_local_key();
             }
+            self.save_push_comments(previous)?;
         }
-        self.persist_review_session();
         let mut comments = self.review_comments.clone();
         let previous_file = self.multi_diff.selected_index;
         for comment in &mut comments {
@@ -9145,7 +9154,7 @@ impl App {
             }
         }
         self.multi_diff.select_file(previous_file);
-        comments
+        Ok(comments)
     }
 
     // A pull can start before another session saves and publishes a draft.
@@ -9200,24 +9209,32 @@ impl App {
         &mut self,
         submitted: &ReviewComment,
         provider: ReviewProviderComment,
-    ) -> bool {
+    ) -> anyhow::Result<Option<u64>> {
         let Some(index) = self
             .review_comments
             .iter()
             .position(|comment| comment.local_key == submitted.local_key)
         else {
-            return false;
+            return Ok(None);
         };
+        let previous = self.review_comments.clone();
         let current = &mut self.review_comments[index];
-        if !merge_review_comment_receipt(current, submitted, provider) {
-            return false;
+        if !merge_review_comment_receipt(current, submitted, provider)
+            || (*current == previous[index] && !(submitted.deleted && current.deleted))
+        {
+            return Ok(None);
         }
+        let id = current.id;
         if submitted.deleted && current.deleted {
             self.review_comments.remove(index);
         }
-        self.touch_review_state();
-        self.persist_review_session();
-        true
+        self.save_push_comments(previous)?;
+        Ok(Some(
+            self.review_comments
+                .iter()
+                .find(|comment| comment.local_key == submitted.local_key)
+                .map_or(id, |comment| comment.id),
+        ))
     }
 
     pub(crate) fn mark_review_thread_synced(
@@ -9228,7 +9245,8 @@ impl App {
         thread_id: &str,
         resolved: bool,
         comment_states: &[(u64, bool)],
-    ) -> Vec<u64> {
+    ) -> anyhow::Result<Vec<u64>> {
+        let previous = self.review_comments.clone();
         let mut changed = Vec::new();
         for comment in &mut self.review_comments {
             let matches = comment.provider.as_ref().is_some_and(|provider| {
@@ -9255,13 +9273,16 @@ impl App {
                     comment.resolution_snapshot = None;
                 }
             }
-            changed.push(comment.id);
+        }
+        for (comment, before) in self.review_comments.iter().zip(&previous) {
+            if comment != before {
+                changed.push(comment.id);
+            }
         }
         if !changed.is_empty() {
-            self.touch_review_state();
-            self.persist_review_session();
+            self.save_push_comments(previous)?;
         }
-        changed
+        Ok(changed)
     }
 
     pub(crate) fn canonicalize_review_provider_repo(
@@ -9269,7 +9290,8 @@ impl App {
         provider_id: &str,
         pr_number: u64,
         repo: &str,
-    ) -> bool {
+    ) -> anyhow::Result<bool> {
+        let previous = self.review_comments.clone();
         let mut changed = false;
         for comment in &mut self.review_comments {
             let Some(provider) = comment.provider.as_mut() else {
@@ -9284,10 +9306,24 @@ impl App {
             }
         }
         if changed {
-            self.touch_review_state();
-            self.persist_review_session();
+            self.save_push_comments(previous)?;
         }
-        changed
+        Ok(changed)
+    }
+
+    fn save_push_comments(&mut self, previous: Vec<ReviewComment>) -> anyhow::Result<()> {
+        let baseline = self.review_session_baseline.clone();
+        if let Err(error) = self.save_review_for_switch() {
+            // A failed receipt must not make a later sibling write fail on the same row.
+            // If reconciliation reloaded the session, keep its rebased edits in memory.
+            if self.review_session_baseline == baseline {
+                self.review_comments = previous;
+            }
+            self.touch_review_state();
+            return Err(error);
+        }
+        self.touch_review_state();
+        Ok(())
     }
 
     pub(crate) fn upsert_provider_review_comment(&mut self, mut comment: ReviewComment) -> u64 {
@@ -10158,7 +10194,7 @@ mod tests {
         .unwrap();
         app.review_comments[0].anchor.old_range = Some(ReviewRange { start: 1, end: 1 });
 
-        let comments = app.review_comments_for_sync();
+        let comments = app.review_comments_for_sync().unwrap();
         assert_eq!(comments[0].anchor.old_range, None);
         assert_eq!(
             comments[0].anchor.new_range,
@@ -10189,7 +10225,7 @@ mod tests {
         app.review_comments[0].anchor.old_range = Some(ReviewRange { start: 2, end: 2 });
         app.multi_diff.mark_diff_computing(0);
 
-        let comments = app.review_comments_for_sync();
+        let comments = app.review_comments_for_sync().unwrap();
         assert_eq!(comments[0].anchor.old_range, None);
         assert_eq!(
             comments[0].anchor.new_range,
@@ -10477,7 +10513,10 @@ mod tests {
         app.review_comments.push(submitted.clone());
         app.review_comments[0].body = "newer text".to_owned();
         let provider = provider_link("clean");
-        assert!(app.apply_review_comment_receipt(&submitted, provider));
+        assert!(app
+            .apply_review_comment_receipt(&submitted, provider)
+            .unwrap()
+            .is_some());
         assert_eq!(app.review_comments[0].body, "newer text");
         assert_eq!(
             app.review_comments[0].provider.as_ref().unwrap().sync_state,
@@ -10485,7 +10524,10 @@ mod tests {
         );
         let submitted = app.review_comments[0].clone();
         app.review_comments[0].deleted = true;
-        assert!(app.apply_review_comment_receipt(&submitted, provider_link("clean")));
+        assert!(app
+            .apply_review_comment_receipt(&submitted, provider_link("clean"))
+            .unwrap()
+            .is_some());
         assert!(app.review_comments[0].deleted);
         assert_eq!(
             app.review_comments[0].provider.as_ref().unwrap().sync_state,
@@ -11804,7 +11846,8 @@ mod tests {
                 "thread-1",
                 true,
                 &[(1, true), (2, true)],
-            ),
+            )
+            .unwrap(),
             vec![1, 2]
         );
         let provider = app.review_comments[0].provider.as_ref().unwrap();
@@ -11910,7 +11953,8 @@ mod tests {
                 "thread-1",
                 true,
                 &[(1, true)],
-            ),
+            )
+            .unwrap(),
             vec![1]
         );
         assert!(!app.review_comments[0].resolved);
@@ -11942,7 +11986,8 @@ mod tests {
                 "thread-1",
                 true,
                 &[(1, true), (2, false)],
-            ),
+            )
+            .unwrap(),
             vec![1, 2]
         );
         assert!(app.review_comments.iter().all(|comment| comment.resolved));
@@ -12307,7 +12352,10 @@ mod tests {
             .find(|comment| comment.id == 1)
             .unwrap()
             .clone();
-        assert!(app.apply_review_comment_receipt(&submitted, pushed_parent));
+        assert!(app
+            .apply_review_comment_receipt(&submitted, pushed_parent)
+            .unwrap()
+            .is_some());
         let overlays = app.review_comment_overlays_for_current_file();
         assert!(!overlays[0].anchor_key.starts_with("reply|"));
         assert!(overlays[1].anchor_key.starts_with("reply|"));
@@ -12562,7 +12610,11 @@ mod tests {
         assert!(app.set_review_comment_resolved_from_cli(2, true).unwrap());
         assert_eq!(add_line_comment(&mut app, "added"), 5);
         assert!(app.remove_review_comment_from_cli(2).unwrap());
-        assert!(app.review_comments_for_sync().iter().all(|c| c.id != 3));
+        assert!(app
+            .review_comments_for_sync()
+            .unwrap()
+            .iter()
+            .all(|c| c.id != 3));
         // The same comment is reported once.
         assert!(app.take_review_notices().is_empty());
         assert_eq!(
@@ -12787,7 +12839,7 @@ mod tests {
         assert_eq!(app.take_review_notices().len(), 1);
         assert_eq!(add_line_comment(&mut app, "second"), 4);
         // Push publishes a comment without a parent as a new thread.
-        let reply = &app.review_comments_for_sync()[1];
+        let reply = &app.review_comments_for_sync().unwrap()[1];
         assert_eq!(reply.body, "local reply");
         assert!(reply.in_reply_to.is_some());
         assert!(app
@@ -13121,6 +13173,7 @@ mod tests {
         assert!(app.remove_review_comment_from_cli(reply_id).unwrap());
         assert!(app
             .review_comments_for_sync()
+            .unwrap()
             .iter()
             .all(|comment| comment.id != reply_id));
     }
@@ -13135,7 +13188,10 @@ mod tests {
         let mut parent_provider = provider_link("clean");
         parent_provider.thread_id = Some("thread-1".to_string());
         parent_provider.thread_resolved = Some(false);
-        assert!(app.apply_review_comment_receipt(&parent, parent_provider));
+        assert!(app
+            .apply_review_comment_receipt(&parent, parent_provider)
+            .unwrap()
+            .is_some());
         let reply_id = app
             .add_review_reply_from_cli(parent_id, "removed while publishing".to_string())
             .unwrap();
@@ -13150,9 +13206,13 @@ mod tests {
         let mut receipt = provider_link("clean");
         receipt.comment_id = "11".to_string();
         crate::remote_sync::complete_reply_metadata(&submitted, &mut receipt);
-        assert!(reopened.apply_review_comment_receipt(&submitted, receipt));
+        assert!(reopened
+            .apply_review_comment_receipt(&submitted, receipt)
+            .unwrap()
+            .is_some());
         let deleted = reopened
             .review_comments_for_sync()
+            .unwrap()
             .into_iter()
             .find(|comment| comment.id == reply_id)
             .unwrap();
@@ -13237,7 +13297,10 @@ mod tests {
             .find(|comment| comment.id == reply_id)
             .unwrap()
             .clone();
-        assert!(app.apply_review_comment_receipt(&submitted, clean));
+        assert!(app
+            .apply_review_comment_receipt(&submitted, clean)
+            .unwrap()
+            .is_some());
 
         let mut incoming = app
             .review_comments
@@ -14087,7 +14150,10 @@ mod tests {
         assert!(external
             .edit_review_comment_from_cli(1, "edited".to_string())
             .unwrap());
-        assert!(publisher.apply_review_comment_receipt(&submitted, provider_link("clean")));
+        assert!(publisher
+            .apply_review_comment_receipt(&submitted, provider_link("clean"))
+            .unwrap()
+            .is_some());
 
         let mut reopened = persistent_test_app(&base);
         reopened.load_review_mode();
@@ -14112,7 +14178,10 @@ mod tests {
         let mut external = persistent_test_app(&base);
         external.load_review_mode();
         let submitted = external.review_comments[0].clone();
-        assert!(external.apply_review_comment_receipt(&submitted, provider_link("clean")));
+        assert!(external
+            .apply_review_comment_receipt(&submitted, provider_link("clean"))
+            .unwrap()
+            .is_some());
 
         assert!(tui.persist_review_session());
         let mut reopened = persistent_test_app(&base);

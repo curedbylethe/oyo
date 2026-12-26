@@ -272,9 +272,9 @@ impl ReviewProviderPushOps for ForgejoPushOps<'_> {
     }
 
     fn set_thread_resolved(&mut self, _thread_id: &str, _resolved: bool) -> Result<()> {
-        anyhow::bail!(
+        Err(crate::remote_sync::WriteFailure::Unsupported(anyhow!(
             "the Forgejo API exposes resolved review state as read-only and has no thread resolve endpoint"
-        )
+        )).into())
     }
 }
 
