@@ -58,7 +58,7 @@ comment() {
 }
 wait_for_finish() {
     for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-        [ -f finish ] && break
+        [ -f "${1:-finish}" ] && break
         sleep 1
     done
 }
@@ -68,13 +68,41 @@ case "$*" in
         printf '{"number":%s,"title":"Test","url":"https://github.com/owner/repo/pull/%s","baseRefName":"main","headRefName":"feature","baseRefOid":"%s","headRefOid":"%s"}\n' "$TEST_PR" "$TEST_PR" "$TEST_BASE" "$TEST_HEAD"
         ;;
     "api user "*)
-        if [ "${TEST_WAIT_FOR_USER:-}" = yes ]; then
-            touch waiting_user
-            wait_for_finish
-        fi
+        case "${TEST_WAIT_FOR_USER:-}" in
+            yes) touch waiting_user; wait_for_finish ;;
+            separate) touch waiting_user; wait_for_finish release_user ;;
+        esac
         echo '{"login":"me"}'
         ;;
+    "api --hostname github.com repos/owner/repo/pulls/7/files?"*)
+        echo '[{"filename":"file.txt","status":"modified","additions":1,"deletions":1}]'
+        ;;
+    "api --hostname github.com repos/owner/repo/pulls/7")
+        printf '{"number":7,"changed_files":1,"base":{"sha":"%s","repo":{"full_name":"owner/repo"}},"head":{"sha":"%s","repo":{"full_name":"owner/repo"}}}\n' "$TEST_BASE" "$TEST_HEAD"
+        ;;
+    "api --hostname github.com repos/owner/repo/compare/"*)
+        printf '{"merge_base_commit":{"sha":"%s"}}\n' "$TEST_BASE"
+        ;;
+    "api --hostname github.com repos/owner/repo/git/trees/"*)
+        case "$*" in *"$TEST_BASE"*) revision=$TEST_BASE ;; *) revision=$TEST_HEAD ;; esac
+        blob=$(git rev-parse "$revision:file.txt")
+        printf '{"tree":[{"path":"file.txt","type":"blob","sha":"%s"}]}\n' "$blob"
+        ;;
+    "api --hostname github.com repos/owner/repo/git/blobs/"*)
+        blob=${4##*/}
+        content=$(git cat-file blob "$blob" | base64 | tr -d '\n')
+        size=$(git cat-file -s "$blob")
+        printf '{"sha":"%s","size":%s,"encoding":"base64","content":"%s"}\n' "$blob" "$size" "$content"
+        ;;
     "api repos/owner/repo "*) echo '{"full_name":"owner/repo"}' ;;
+    "api graphql "*"mutation("*)
+        printf '%s\n' "$*" >> thread_writes
+        thread=
+        for argument do
+            case "$argument" in threadId=*) thread=${argument#threadId=} ;; esac
+        done
+        printf '{"data":{"resolveReviewThread":{"thread":{"id":"%s","isResolved":true}}}}\n' "$thread"
+        ;;
     "api graphql "*)
         echo '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":[{"id":"T","isResolved":false,"comments":{"nodes":[{"fullDatabaseId":44}],"pageInfo":{"hasNextPage":false}}},{"id":"Root","isResolved":false,"comments":{"nodes":[{"fullDatabaseId":99}],"pageInfo":{"hasNextPage":false}}}],"pageInfo":{"hasNextPage":false}}}}}}'
         ;;
@@ -106,6 +134,14 @@ case "$*" in
             *'"body":"blocker"'*) comment 98 blocker ;;
             *) comment 99 posted ;;
         esac
+        ;;
+    "api --hostname github.com -X DELETE "*)
+        if [ -f deletes ]; then
+            printf '%s\n' "$*" >> deletes
+            echo 'gh: Not found (HTTP 404)' >&2
+            exit 1
+        fi
+        printf '%s\n' "$*" >> deletes
         ;;
     "api --hostname github.com -X PATCH "*)
         cat >> patches
@@ -150,6 +186,8 @@ esac
         command
             .current_dir(&self.dir)
             .env("XDG_CONFIG_HOME", self.dir.join("config"))
+            .env("GH_TOKEN", "test-token")
+            .arg("--remote-full")
             .env("PATH", path)
             .env("TEST_BASE", &self.base)
             .env("TEST_HEAD", &self.head)
@@ -175,6 +213,11 @@ esac
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
+        self.wait_for_marker(marker);
+        child
+    }
+
+    fn wait_for_marker(&self, marker: &str) {
         let deadline = Instant::now() + Duration::from_secs(15);
         let marker = self.dir.join(marker);
         while !marker.is_file() && Instant::now() < deadline {
@@ -182,14 +225,14 @@ esac
         }
         assert!(
             marker.is_file(),
-            "The first {action} never reached its pause point"
+            "The command did not reach {}",
+            marker.display()
         );
-        child
     }
 
     fn finish_delayed(&self, child: Child) -> Value {
         fs::write(self.dir.join("finish"), "").unwrap();
-        Self::json(child.wait_with_output().unwrap())
+        Self::push_json(child.wait_with_output().unwrap())
     }
 
     fn json(output: Output) -> Value {
@@ -197,8 +240,19 @@ esac
         serde_json::from_slice(&output.stdout).unwrap()
     }
 
+    fn push_json(output: Output) -> Value {
+        let value: Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("{error}: {output:?}"));
+        assert_eq!(
+            output.status.success(),
+            value["ok"].as_bool().unwrap(),
+            "{output:?}"
+        );
+        value
+    }
+
     fn push(&self, pr: &str) -> Value {
-        Self::json(
+        Self::push_json(
             self.command(pr.parse().unwrap(), &["push", "--pr", pr])
                 .output()
                 .unwrap(),
@@ -257,6 +311,17 @@ fn shared_journal_recovers_inherited_draft_and_scopes_claims_by_review() {
     review.set_save_failure(true);
     let first = review.push("7");
     assert_eq!(first["created"], 1, "{first}");
+    assert_eq!(first["ok"], false);
+    assert_eq!(first["changedComments"], serde_json::json!([]));
+    let failure = first["errors"].to_string();
+    assert!(
+        failure.contains("Provider accepted create for comment 1 (provider ID 99)"),
+        "{failure}"
+    );
+    assert!(
+        failure.contains("saving the review receipt failed") && failure.contains("disk fault"),
+        "{failure}"
+    );
     let other = review.push("8");
     assert_eq!(other["created"], 1, "{other}");
     review.set_save_failure(false);
@@ -326,11 +391,14 @@ fn overlapping_pushes_post_once() {
     let review = Review::new();
     review.add("draft");
     let first = review.start_delayed("push", "TEST_SLOW_BODY", "draft", "posts");
-    let second = Review::json(review.command(7, &["push"]).output().unwrap());
+    let second = Review::push_json(review.command(7, &["push"]).output().unwrap());
     let first = review.finish_delayed(first);
     assert_eq!(first["created"], 1);
     assert_eq!(second["created"], 0);
-    assert!(second["warnings"].to_string().contains("uncertain"));
+    assert_eq!(second["ok"], false);
+    assert!(second["errors"]
+        .to_string()
+        .contains("Uncertain publication"));
     assert_eq!(review.posts().lines().count(), 1);
 }
 
@@ -351,7 +419,7 @@ fn older_push_cannot_overwrite_a_newer_publication_receipt() {
 
     assert_eq!(second["created"], 1, "{second}");
     assert_eq!(first["created"], 1, "{first}");
-    assert!(first["warnings"]
+    assert!(first["errors"]
         .to_string()
         .contains("changed during this push"));
     assert_eq!(review.posts().lines().count(), 2);
@@ -399,18 +467,24 @@ fn replay_rechecks_draft_after_an_earlier_provider_request() {
     }
     fs::remove_file(review.dir.join("posts")).unwrap();
     let first = review.start_delayed("push", "TEST_SLOW_BODY", "blocker", "posts");
-    Review::json(
-        review
-            .command(7, &["comment", "edit", "2", "--body", "new"])
-            .output()
-            .unwrap(),
+    // Recovery has already saved the PR review. Edit its row while the first
+    // worker is posting the sibling, as another PR session could.
+    let db = Connection::open(review.db_path()).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE comments SET comment_json = json_set(comment_json, '$.body', 'new')
+             WHERE review_key LIKE 'pr:%' AND id = 2",
+            [],
+        )
+        .unwrap(),
+        1
     );
     let second = review.push("7");
     let first = review.finish_delayed(first);
 
     assert_eq!(second["updated"], 1, "{second}");
     assert_eq!(first["updated"], 0, "{first}");
-    assert!(first["warnings"]
+    assert!(first["errors"]
         .to_string()
         .contains("changed during this push"));
     let patches = fs::read_to_string(review.dir.join("patches")).unwrap();
@@ -418,20 +492,80 @@ fn replay_rechecks_draft_after_an_earlier_provider_request() {
 }
 
 #[test]
+fn replay_rechecks_an_edit_discovered_during_receipt_save() {
+    let review = Review::new();
+    review.add("reject");
+    review.add("original");
+    let pulled = Review::json(review.command(7, &["pull", "--pr", "7"]).output().unwrap());
+    review.set_save_failure(true);
+    assert_eq!(review.push("7")["created"], 1);
+    review.set_save_failure(false);
+    fs::remove_file(review.dir.join("posts")).unwrap();
+
+    let db = Connection::open(review.db_path()).unwrap();
+    let review_key = pulled["reviewKey"].as_str().unwrap();
+    let edit = |old: &str, new: &str| {
+        assert_eq!(
+            db.execute(
+                "UPDATE comments SET comment_json = json_set(comment_json, '$.body', ?1)
+             WHERE review_key = ?2 AND json_extract(comment_json, '$.body') = ?3",
+                rusqlite::params![new, review_key, old],
+            )
+            .unwrap(),
+            1
+        );
+    };
+    edit("reject", "blocker");
+    let first = review
+        .command(7, &["push", "--pr", "7"])
+        .env("TEST_WAIT_FOR_USER", "separate")
+        .env("TEST_SLOW_BODY", "blocker")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    review.wait_for_marker("waiting_user");
+    edit("original", "reconciled");
+    fs::write(review.dir.join("release_user"), "").unwrap();
+    review.wait_for_marker("posts");
+    edit("reconciled", "newest");
+    let second = review.push("7");
+    let first = review.finish_delayed(first);
+
+    assert_eq!(second["updated"], 1, "{second}");
+    assert_eq!(first["updated"], 0, "{first}");
+    assert!(
+        first["errors"]
+            .to_string()
+            .contains("changed during this push"),
+        "{first}"
+    );
+    assert_eq!(
+        fs::read_to_string(review.dir.join("patches")).unwrap(),
+        r#"{"body":"newest"}"#
+    );
+}
+
+#[test]
 fn blocked_outcome_is_not_reposted_and_rejection_can_be_corrected() {
     let review = Review::new();
     review.add("uncertain");
     assert_eq!(review.push("7")["created"], 0);
-    assert!(review.push("7")["warnings"]
+    let uncertain = review.push("7");
+    assert_eq!(uncertain["ok"], false);
+    assert!(uncertain["errors"]
         .to_string()
-        .contains("uncertain"));
+        .contains("Uncertain publication"));
     assert_eq!(review.posts().lines().count(), 1);
 
     let review = Review::new();
     review.add("reject");
     let result = review.push("7");
     assert!(
-        result["warnings"].to_string().contains("HTTP 422"),
+        result["errors"]
+            .to_string()
+            .contains("Provider rejected create comment 1")
+            && result["errors"].to_string().contains("HTTP 422"),
         "{result}"
     );
     Review::json(
@@ -442,6 +576,280 @@ fn blocked_outcome_is_not_reposted_and_rejection_can_be_corrected() {
     );
     assert_eq!(review.push("7")["created"], 1);
     assert_eq!(review.posts().lines().count(), 1);
+}
+
+#[test]
+fn failed_recovery_stops_new_provider_writes() {
+    let review = Review::new();
+    review.add("draft");
+    review.add("blocker");
+    let db = Connection::open(review.db_path()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fault BEFORE INSERT ON comments
+         WHEN json_extract(NEW.comment_json, '$.provider.commentId') = '99'
+         BEGIN SELECT RAISE(ABORT, 'disk fault'); END;",
+    )
+    .unwrap();
+    let first = review.push("7");
+    assert_eq!(first["ok"], false, "{first}");
+    assert_eq!(first["created"], 2, "{first}");
+    assert_eq!(first["changedComments"], serde_json::json!([2]), "{first}");
+    review.add("new");
+    assert_eq!(db.execute(
+        "UPDATE comments SET review_key = ?1 WHERE json_extract(comment_json, '$.body') = 'new'",
+        [first["reviewKey"].as_str().unwrap()],
+    ).unwrap(), 1);
+    let blocked = review.push("7");
+    assert_eq!(blocked["ok"], false, "{blocked}");
+    assert!(
+        blocked["errors"]
+            .to_string()
+            .contains("saving the recovered receipt failed"),
+        "{blocked}"
+    );
+    assert_eq!(review.posts().lines().count(), 2);
+
+    db.execute_batch("DROP TRIGGER fault").unwrap();
+    let recovered = review.push("7");
+    assert_eq!(recovered["ok"], true, "{recovered}");
+    assert_eq!(recovered["created"], 1, "{recovered}");
+    assert_eq!(review.posts().lines().count(), 3);
+}
+
+#[test]
+fn url_push_reports_accepted_receipt_save_failure_and_recovers_it() {
+    let review = Review::new();
+    let url = "https://github.com/owner/repo/pull/7";
+    Review::json(
+        review
+            .command(
+                7,
+                &[
+                    "comment",
+                    "new",
+                    "--file",
+                    "file.txt",
+                    "--new-line",
+                    "1",
+                    "--body",
+                    "draft",
+                    "-t",
+                    url,
+                ],
+            )
+            .output()
+            .unwrap(),
+    );
+    review.set_save_failure(true);
+    let push = || Review::push_json(review.command(7, &["push", "-t", url]).output().unwrap());
+    let first = push();
+    assert_eq!(first["ok"], false, "{first}");
+    assert_eq!(first["created"], 1, "{first}");
+    assert!(
+        first["errors"]
+            .to_string()
+            .contains("saving the review receipt failed"),
+        "{first}"
+    );
+    let failed_recovery = push();
+    assert_eq!(failed_recovery["ok"], false, "{failed_recovery}");
+    assert!(
+        failed_recovery["errors"]
+            .to_string()
+            .contains("saving the recovered receipt failed"),
+        "{failed_recovery}"
+    );
+    review.set_save_failure(false);
+    let recovered = push();
+    assert_eq!(recovered["ok"], true, "{recovered}");
+    assert_eq!(recovered["created"], 0, "{recovered}");
+    assert_eq!(review.posts().lines().count(), 1);
+}
+
+#[test]
+fn journal_write_failure_reports_confirmed_acceptance() {
+    let review = Review::new();
+    review.add("draft");
+    let db = Connection::open(review.db_path().with_file_name("provider-sync.db")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE mutations (operation_key TEXT PRIMARY KEY, submitted TEXT NOT NULL, receipt TEXT);
+         CREATE TRIGGER fault BEFORE UPDATE ON mutations
+         BEGIN SELECT RAISE(ABORT, 'journal fault'); END;"
+    ).unwrap();
+    let pushed = review.push("7");
+    assert_eq!(pushed["ok"], false, "{pushed}");
+    assert_eq!(pushed["created"], 1, "{pushed}");
+    assert_eq!(
+        pushed["changedComments"],
+        serde_json::json!([1]),
+        "{pushed}"
+    );
+    let failure = pushed["errors"].to_string();
+    assert!(
+        failure.contains("Provider accepted create for comment 1 (provider ID 99)"),
+        "{failure}"
+    );
+    assert!(
+        failure.contains("saving the publication journal receipt failed")
+            && failure.contains("journal fault"),
+        "{failure}"
+    );
+    assert_eq!(review.push("7")["created"], 0);
+    assert_eq!(review.posts().lines().count(), 1);
+}
+
+#[test]
+fn mixed_acceptance_and_rejection_keep_successful_receipt() {
+    let review = Review::new();
+    review.add("draft");
+    review.add("reject");
+    let pushed = review.push("7");
+    assert_eq!(pushed["ok"], false, "{pushed}");
+    assert_eq!(pushed["created"], 1, "{pushed}");
+    assert_eq!(
+        pushed["changedComments"],
+        serde_json::json!([1]),
+        "{pushed}"
+    );
+    assert_eq!(pushed["warnings"], serde_json::json!([]));
+    assert!(
+        pushed["errors"]
+            .to_string()
+            .contains("Provider rejected create comment 2"),
+        "{pushed}"
+    );
+    let next = review.push("7");
+    assert_eq!(next["ok"], false, "{next}");
+    assert_eq!(next["created"], 0, "{next}");
+    assert_eq!(next["changedComments"], serde_json::json!([]), "{next}");
+    assert_eq!(review.posts().lines().count(), 1);
+}
+
+#[test]
+fn accepted_delete_keeps_the_tombstone_and_clears_its_pending_state() {
+    let review = Review::new();
+    review.add("draft");
+    assert_eq!(review.push("7")["created"], 1);
+    let db = Connection::open(review.db_path()).unwrap();
+    db.execute_batch(
+        "UPDATE comments
+         SET comment_json = json_set(comment_json, '$.deleted', json('true'), '$.provider.syncState', 'deleted')
+         WHERE review_key LIKE 'pr:%';
+         CREATE TRIGGER fault BEFORE UPDATE ON comments
+         WHEN json_extract(NEW.comment_json, '$.deleted') = 1
+              AND json_extract(NEW.comment_json, '$.provider.syncState') = 'clean'
+         BEGIN SELECT RAISE(ABORT, 'delete receipt fault'); END;"
+    ).unwrap();
+    let failed = review.push("7");
+    assert_eq!(failed["ok"], false, "{failed}");
+    assert_eq!(failed["deleted"], 1, "{failed}");
+    assert_eq!(failed["changedComments"], serde_json::json!([]), "{failed}");
+    assert!(
+        failed["errors"]
+            .to_string()
+            .contains("Provider accepted delete for comment 1"),
+        "{failed}"
+    );
+    db.execute_batch("DROP TRIGGER fault").unwrap();
+
+    let retried = review.push("7");
+    assert_eq!(retried["ok"], true, "{retried}");
+    assert_eq!(retried["deleted"], 1, "{retried}");
+    assert_eq!(
+        retried["changedComments"],
+        serde_json::json!([1]),
+        "{retried}"
+    );
+    let tombstone: String = db
+        .query_row(
+            "SELECT comment_json FROM comments WHERE review_key LIKE 'pr:%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let tombstone: Value = serde_json::from_str(&tombstone).unwrap();
+    assert_eq!(tombstone["deleted"], true);
+    assert_eq!(tombstone["provider"]["syncState"], "clean");
+
+    let done = review.push("7");
+    assert_eq!(done["deleted"], 0, "{done}");
+    assert_eq!(done["changedComments"], serde_json::json!([]), "{done}");
+    assert_eq!(
+        fs::read_to_string(review.dir.join("deletes"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn canonicalization_save_failure_stops_provider_writes() {
+    let review = Review::new();
+    Review::json(review.command(7, &["pull", "--pr", "7"]).output().unwrap());
+    let db = Connection::open(review.db_path()).unwrap();
+    db.execute(
+        "UPDATE comments SET comment_json = json_set(comment_json, '$.resolved', json('true'), '$.provider.resolvedDirty', json('true')) WHERE id = 1",
+        [],
+    ).unwrap();
+    db.execute_batch(
+        "UPDATE comments SET comment_json = json_set(comment_json, '$.provider.repo', 'old-owner/repo');
+         CREATE TRIGGER fault BEFORE UPDATE ON comments
+         BEGIN SELECT RAISE(ABORT, 'canonicalization fault'); END;"
+    ).unwrap();
+    let pushed = review.push("7");
+    assert_eq!(pushed["ok"], false, "{pushed}");
+    let failure = pushed["errors"].to_string();
+    assert!(
+        failure.contains("Save canonical review repository before pushing"),
+        "{failure}"
+    );
+    assert!(failure.contains("canonicalization fault"), "{failure}");
+    assert!(!review.dir.join("thread_writes").exists());
+}
+
+#[test]
+fn accepted_thread_update_reports_local_commit_failure() {
+    let review = Review::new();
+    Review::json(review.command(7, &["pull", "--pr", "7"]).output().unwrap());
+    let db = Connection::open(review.db_path()).unwrap();
+    db.execute(
+        "UPDATE comments SET comment_json = json_set(comment_json, '$.resolved', json('true'), '$.provider.resolvedDirty', json('true')) WHERE id = 1",
+        [],
+    ).unwrap();
+    db.execute_batch(
+        "CREATE TABLE commit_parent (id INTEGER PRIMARY KEY);
+         CREATE TABLE commit_failure (parent_id INTEGER REFERENCES commit_parent(id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER fault BEFORE UPDATE ON comments
+         WHEN json_extract(NEW.comment_json, '$.provider.threadResolved') = 1
+         BEGIN INSERT INTO commit_failure VALUES (1); END;"
+    ).unwrap();
+    let pushed = review.push("7");
+    assert_eq!(pushed["ok"], false, "{pushed}");
+    assert_eq!(pushed["threadsUpdated"], 1, "{pushed}");
+    assert_eq!(pushed["changedComments"], serde_json::json!([]), "{pushed}");
+    let failure = pushed["errors"].to_string();
+    assert!(
+        failure.contains("Provider accepted resolve for review thread T"),
+        "{failure}"
+    );
+    assert!(
+        failure.contains("saving the thread state failed")
+            && failure.contains("commit review transaction"),
+        "{failure}"
+    );
+    let state: bool = db.query_row(
+        "SELECT json_extract(comment_json, '$.provider.threadResolved') FROM comments WHERE id = 1",
+        [], |row| row.get(0)
+    ).unwrap();
+    assert!(!state);
+    assert_eq!(
+        fs::read_to_string(review.dir.join("thread_writes"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
 }
 
 fn add_pr_reply(review: &Review, pulled: &Value) {

@@ -1,9 +1,9 @@
 use crate::{
     provider_adapter, provider_pr, provider_whoami, App, ProviderPr, ReviewComment,
-    ReviewProviderComment, ReviewProviderPushOps, ReviewPushChange, ReviewPushOutcome,
-    ReviewRemote, ReviewSyncAction, ReviewSyncWorker, ReviewSyncWorkerResult,
+    ReviewProviderComment, ReviewProviderPushOps, ReviewPushOutcome, ReviewRemote,
+    ReviewSyncAction, ReviewSyncWorker, ReviewSyncWorkerResult,
 };
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use serde_json::Value;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -13,18 +13,99 @@ use std::sync::{
 #[derive(Debug)]
 pub(crate) enum WriteFailure {
     NotAttempted(anyhow::Error),
+    Rejected(anyhow::Error),
+    Unsupported(anyhow::Error),
     MayHaveSucceeded(anyhow::Error),
 }
 
 impl std::fmt::Display for WriteFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotAttempted(error) | Self::MayHaveSucceeded(error) => error.fmt(formatter),
+            Self::NotAttempted(error)
+            | Self::Rejected(error)
+            | Self::Unsupported(error)
+            | Self::MayHaveSucceeded(error) => write!(formatter, "{error:#}"),
         }
     }
 }
 
 impl std::error::Error for WriteFailure {}
+
+impl WriteFailure {
+    fn provider(error: anyhow::Error) -> Self {
+        match error.downcast::<Self>() {
+            Ok(failure) => failure,
+            Err(error) if confirmed_rejection(&error) => Self::Rejected(error),
+            Err(error) => Self::MayHaveSucceeded(error),
+        }
+    }
+
+    fn preparation(error: anyhow::Error) -> anyhow::Error {
+        match error.downcast::<Self>() {
+            Ok(failure) => failure.into(),
+            Err(error) => Self::NotAttempted(error).into(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PublicationStatus {
+    pub(crate) replayed: bool,
+    pub(crate) journal_error: Option<anyhow::Error>,
+}
+
+pub(crate) fn report_write_failure(
+    action: &str,
+    error: anyhow::Error,
+    errors: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
+    match WriteFailure::provider(error) {
+        failure @ WriteFailure::NotAttempted(_) => {
+            errors.push(format!("{action} did not reach the provider: {failure}"));
+        }
+        failure @ WriteFailure::Rejected(_) => {
+            errors.push(format!("Provider rejected {action}: {failure}"));
+        }
+        failure @ WriteFailure::MayHaveSucceeded(_) => errors.push(format!(
+            "Uncertain publication outcome for {action}: {failure}. Pull and inspect the provider before retrying."
+        )),
+        failure @ WriteFailure::Unsupported(_) => warnings.push(format!("{action}: {failure}")),
+    }
+}
+
+pub(crate) fn receipt_operation(submitted: &ReviewComment) -> &'static str {
+    match submitted.provider.as_ref() {
+        _ if submitted.deleted => "delete",
+        None => "create",
+        Some(link) if link.comment_id.is_empty() => "reply",
+        Some(_) => "update",
+    }
+}
+
+pub(crate) fn receipt_save_error(
+    submitted: &ReviewComment,
+    provider: &ReviewProviderComment,
+    step: &str,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    anyhow!(
+        "Provider accepted {} for comment {} (provider ID {}), but {step} failed: {error:#}. Pull and inspect the provider before retrying.",
+        receipt_operation(submitted), submitted.id, provider.comment_id
+    )
+}
+
+fn apply_recovered_receipt(
+    app: &mut App,
+    submitted: &ReviewComment,
+    provider: ReviewProviderComment,
+) -> Result<()> {
+    app.apply_review_comment_receipt(submitted, provider.clone())
+        .map_err(|error| {
+            receipt_save_error(submitted, &provider, "saving the recovered receipt", error)
+        })?;
+    Ok(())
+}
 
 #[derive(Clone)]
 pub(crate) struct RemoteReviewContext {
@@ -121,7 +202,8 @@ impl RemoteReviewContext {
                 && match comment.provider.as_ref() {
                     None => !comment.deleted && comment.in_reply_to.is_none(),
                     Some(provider) if provider.comment_id.is_empty() => !comment.deleted,
-                    Some(provider) => comment.deleted || provider.sync_state == "dirty",
+                    Some(provider) if comment.deleted => provider.sync_state == "deleted",
+                    Some(provider) => provider.sync_state == "dirty",
                 };
             let resolution_pending = !comment.deleted
                 && comment.provider.as_ref().is_some_and(|provider| {
@@ -187,8 +269,11 @@ impl PublicationJournal {
     }
 
     fn recover_for_app(&self, app: &mut App, destination: &str) -> Result<()> {
-        for (submitted, provider) in self.receipts(destination)? {
-            app.apply_review_comment_receipt(&submitted, provider);
+        for (submitted, provider) in self
+            .receipts(destination)
+            .context("Read publication receipts")?
+        {
+            apply_recovered_receipt(app, &submitted, provider)?;
         }
         Ok(())
     }
@@ -298,7 +383,7 @@ pub(crate) fn prepare_provider_import(
     let receipts = journal.receipts(&destination)?;
     app.load_missing_receipt_drafts(&journal.review_db, &receipts)?;
     for (submitted, provider) in receipts {
-        app.apply_review_comment_receipt(&submitted, provider);
+        apply_recovered_receipt(app, &submitted, provider)?;
     }
     Ok(Some(guard))
 }
@@ -329,23 +414,38 @@ fn traditional_destination(pr: &ProviderPr) -> String {
     .canonical_url()
 }
 
-pub(crate) fn push_traditional(
-    mut comments: Vec<ReviewComment>,
-    pr: &ProviderPr,
-    user: &crate::ProviderUser,
-    journal: Option<&PublicationJournal>,
-) -> Result<ReviewPushOutcome> {
-    let mut inner = provider_adapter(pr.provider)?.push_ops(pr, user);
-    let Some(journal) = journal else {
-        return crate::push_review_comments_to_provider_with_ops(comments, pr, inner.as_mut());
+pub(crate) struct TraditionalPush {
+    comments: Vec<ReviewComment>,
+    journal: Option<PublicationJournal>,
+    destination: String,
+    replayed: std::collections::BTreeMap<String, ReplayedDraft>,
+    warnings: Vec<String>,
+}
+
+pub(crate) fn prepare_traditional_push(app: &mut App, pr: &ProviderPr) -> Result<TraditionalPush> {
+    app.canonicalize_review_provider_repo(pr.provider.id(), pr.number, &pr.repo)
+        .context("Save canonical review repository before pushing")?;
+    let mut push = TraditionalPush {
+        comments: app
+            .review_comments_for_sync()
+            .context("Save review draft identities before pushing")?,
+        journal: PublicationJournal::from_app(app),
+        destination: traditional_destination(pr),
+        replayed: Default::default(),
+        warnings: Vec::new(),
     };
-    let destination = traditional_destination(pr);
-    let mut recovered = Vec::new();
+    let Some(journal) = &push.journal else {
+        return Ok(push);
+    };
     let mut stale = std::collections::BTreeSet::new();
-    let mut replayed = std::collections::BTreeMap::new();
-    for (submitted, provider) in journal.receipts(&destination)? {
-        let Some(current) = comments
-            .iter_mut()
+    let mut recovered = std::collections::BTreeSet::new();
+    for (submitted, provider) in journal
+        .receipts(&push.destination)
+        .context("Read publication receipts")?
+    {
+        let Some(current) = push
+            .comments
+            .iter()
             .find(|c| c.local_key == submitted.local_key)
         else {
             continue;
@@ -358,49 +458,82 @@ pub(crate) fn push_traditional(
         ) {
             continue;
         }
-        let pending_thread = provider.thread_id.as_ref().filter(|_| {
-            !current.deleted
-                && provider.api_kind == "review"
-                && provider
-                    .thread_resolved
-                    .is_some_and(|resolved| resolved != current.resolved)
-        });
-        if current.deleted || current.body != submitted.body || pending_thread.is_some() {
-            if !journal.pending_state_matches(current)? {
-                stale.insert(current.id);
-                continue;
-            }
-            replayed.insert(
-                current.local_key.clone(),
-                ReplayedDraft {
-                    comment: current.clone(),
-                    pending_thread: pending_thread.cloned(),
-                },
-            );
+        let has_pending_change = current.deleted
+            || current.body != submitted.body
+            || pending_replayed_thread(current, &provider).is_some();
+        if has_pending_change && !journal.pending_state_matches(current)? {
+            stale.insert(current.local_key.clone());
+            push.warnings.push(format!(
+                "Comment {} changed during this push. Reload the review and push again to recover it.",
+                current.id
+            ));
+            continue;
         }
-        *current = merged;
-        recovered.push(ReviewPushChange {
-            id: current.id,
-            submitted,
-            provider,
-        });
+        apply_recovered_receipt(app, &submitted, provider)?;
+        recovered.insert(current.local_key.clone());
     }
-    comments.retain(|comment| !stale.contains(&comment.id));
+    push.comments = app
+        .review_comments_for_sync()
+        .context("Save review draft identities before pushing")?;
+    push.comments
+        .retain(|comment| !stale.contains(&comment.local_key));
+    // Saving a receipt can reconcile an edit made after we loaded the review.
+    // Check the resulting draft again at dispatch before publishing that edit.
+    for comment in push
+        .comments
+        .iter()
+        .filter(|comment| recovered.contains(&comment.local_key))
+    {
+        push.replayed.insert(
+            comment.local_key.clone(),
+            ReplayedDraft {
+                comment: comment.clone(),
+                pending_thread: comment
+                    .provider
+                    .as_ref()
+                    .and_then(|provider| pending_replayed_thread(comment, provider))
+                    .cloned(),
+            },
+        );
+    }
+    Ok(push)
+}
+
+fn pending_replayed_thread<'a>(
+    comment: &ReviewComment,
+    provider: &'a ReviewProviderComment,
+) -> Option<&'a String> {
+    provider.thread_id.as_ref().filter(|_| {
+        !comment.deleted
+            && provider.api_kind == "review"
+            && provider
+                .thread_resolved
+                .is_some_and(|resolved| resolved != comment.resolved)
+    })
+}
+
+pub(crate) fn push_traditional(
+    push: TraditionalPush,
+    pr: &ProviderPr,
+    user: &crate::ProviderUser,
+) -> Result<ReviewPushOutcome> {
+    let mut inner = provider_adapter(pr.provider)?.push_ops(pr, user);
+    let Some(journal) = &push.journal else {
+        return crate::push_review_comments_to_provider_with_ops(push.comments, pr, inner.as_mut());
+    };
     let mut ops = JournaledPushOps {
         inner,
         journal: Some(journal),
-        destination,
+        destination: push.destination,
         reviewed: None,
         selected: None,
-        replayed,
+        replayed: push.replayed,
+        publication: PublicationStatus::default(),
     };
-    let mut outcome = crate::push_review_comments_to_provider_with_ops(comments, pr, &mut ops)?;
-    recovered.append(&mut outcome.changes);
-    outcome.changes = recovered;
-    outcome.skipped += stale.len();
-    outcome.warnings.extend(stale.into_iter().map(|id| {
-        format!("Comment {id} changed during this push. Reload the review and push again to recover it.")
-    }));
+    let mut outcome =
+        crate::push_review_comments_to_provider_with_ops(push.comments, pr, &mut ops)?;
+    outcome.skipped += push.warnings.len();
+    outcome.warnings.extend(push.warnings);
     Ok(outcome)
 }
 
@@ -435,6 +568,7 @@ struct JournaledPushOps<'a> {
     reviewed: Option<(&'a RemoteReviewContext, &'a AtomicBool)>,
     selected: Option<ReviewComment>,
     replayed: std::collections::BTreeMap<String, ReplayedDraft>,
+    publication: PublicationStatus,
 }
 
 impl JournaledPushOps<'_> {
@@ -496,9 +630,13 @@ impl JournaledPushOps<'_> {
                     if submitted.body != comment.body {
                         bail!("The published draft for comment {} changed during this push. Reload the review and push again to recover it.", comment.id);
                     }
+                    self.publication.replayed = true;
                     Ok(serde_json::from_str(&receipt)?)
-                },
-                None => Err(anyhow!("Comment {} has an uncertain publication outcome. Pull and inspect the provider before retrying; automatic reposting is blocked to prevent duplicates.", comment.id)),
+                }
+                None => Err(WriteFailure::MayHaveSucceeded(anyhow!(
+                    "a previous publication claim has no receipt; automatic reposting is blocked"
+                ))
+                .into()),
             };
         }
         let saved = journal.saved_comment(&comment.local_key)?
@@ -516,27 +654,49 @@ impl JournaledPushOps<'_> {
             rusqlite::params![&key, serde_json::to_string(comment)?],
         )?;
         if claimed == 0 {
-            bail!("Another push claimed comment {}. Check the provider or push again to recover a completed publication.", comment.id);
+            return Err(WriteFailure::MayHaveSucceeded(anyhow!(
+                "another push claimed this comment"
+            ))
+            .into());
         }
         match execute(self.inner.as_mut()) {
             Ok(mut provider) => {
                 complete_reply_metadata(comment, &mut provider);
-                conn.execute(
-                    "UPDATE mutations SET receipt = ?2 WHERE operation_key = ?1",
-                    rusqlite::params![key, serde_json::to_string(&provider)?],
-                )?;
+                let save = (|| -> Result<()> {
+                    let written = conn.execute(
+                        "UPDATE mutations SET receipt = ?2 WHERE operation_key = ?1",
+                        rusqlite::params![key, serde_json::to_string(&provider)?],
+                    )?;
+                    anyhow::ensure!(written == 1, "Publication claim is missing");
+                    Ok(())
+                })();
+                self.publication.journal_error = save.err();
                 Ok(provider)
             }
             Err(error) => {
-                let retry_safe = match error.downcast_ref::<WriteFailure>() {
-                    Some(WriteFailure::NotAttempted(_)) => true,
-                    Some(WriteFailure::MayHaveSucceeded(_)) => false,
-                    None => confirmed_rejection(&error),
-                };
-                if retry_safe {
-                    conn.execute("DELETE FROM mutations WHERE operation_key = ?1", [&key])?;
+                let failure = WriteFailure::provider(error);
+                if matches!(
+                    failure,
+                    WriteFailure::NotAttempted(_) | WriteFailure::Rejected(_)
+                ) {
+                    if let Err(cleanup) =
+                        conn.execute("DELETE FROM mutations WHERE operation_key = ?1", [&key])
+                    {
+                        return Err(match failure {
+                            WriteFailure::Rejected(error) => WriteFailure::Rejected(error.context(
+                                format!("Could not clear the publication claim: {cleanup}"),
+                            )),
+                            WriteFailure::NotAttempted(error) => {
+                                WriteFailure::NotAttempted(error.context(format!(
+                                    "Could not clear the publication claim: {cleanup}"
+                                )))
+                            }
+                            _ => unreachable!(),
+                        }
+                        .into());
+                    }
                 }
-                Err(error)
+                Err(failure.into())
             }
         }
     }
@@ -558,11 +718,15 @@ impl ReviewProviderPushOps for JournaledPushOps<'_> {
     fn select_comment(&mut self, comment: &ReviewComment) {
         self.selected = Some(comment.clone());
     }
+    fn take_publication_status(&mut self) -> PublicationStatus {
+        std::mem::take(&mut self.publication)
+    }
     fn provider_label(&self) -> &'static str {
         self.inner.provider_label()
     }
     fn create_root(&mut self, comment: &ReviewComment) -> Result<ReviewProviderComment> {
         self.mutate("create", |inner| inner.create_root(comment))
+            .map_err(WriteFailure::preparation)
     }
     fn create_reply(
         &mut self,
@@ -570,29 +734,33 @@ impl ReviewProviderPushOps for JournaledPushOps<'_> {
         body: &str,
     ) -> Result<ReviewProviderComment> {
         self.mutate("reply", |inner| inner.create_reply(provider, body))
+            .map_err(WriteFailure::preparation)
     }
     fn update(
         &mut self,
         provider: &ReviewProviderComment,
         body: &str,
     ) -> Result<ReviewProviderComment> {
-        self.verify_revision()?;
-        self.verify_selected_replay()?;
+        self.verify_revision().map_err(WriteFailure::preparation)?;
+        self.verify_selected_replay()
+            .map_err(WriteFailure::preparation)?;
         self.inner.update(provider, body)
     }
     fn delete(&mut self, provider: &ReviewProviderComment) -> Result<()> {
-        self.verify_revision()?;
-        self.verify_selected_replay()?;
+        self.verify_revision().map_err(WriteFailure::preparation)?;
+        self.verify_selected_replay()
+            .map_err(WriteFailure::preparation)?;
         self.inner.delete(provider)
     }
     fn set_thread_resolved(&mut self, thread_id: &str, resolved: bool) -> Result<()> {
-        self.verify_revision()?;
+        self.verify_revision().map_err(WriteFailure::preparation)?;
         for draft in self
             .replayed
             .values()
             .filter(|draft| draft.pending_thread.as_deref() == Some(thread_id))
         {
-            self.verify_replayed_draft(draft)?;
+            self.verify_replayed_draft(draft)
+                .map_err(WriteFailure::preparation)?;
         }
         self.inner.set_thread_resolved(thread_id, resolved)
     }
@@ -601,7 +769,7 @@ impl ReviewProviderPushOps for JournaledPushOps<'_> {
 pub(crate) fn spawn(
     action: ReviewSyncAction,
     context: RemoteReviewContext,
-    comments: Vec<ReviewComment>,
+    push: Option<(ProviderPr, crate::ProviderUser, Vec<ReviewComment>)>,
 ) -> ReviewSyncWorker {
     let (tx, rx) = std::sync::mpsc::channel();
     let canceled = Arc::new(AtomicBool::new(false));
@@ -612,12 +780,7 @@ pub(crate) fn spawn(
     };
     std::thread::spawn(move || {
         let result = (|| {
-            let pr = context.provider_pr()?;
-            let user = provider_whoami(&pr)?;
-            if canceled.load(Ordering::Acquire) {
-                bail!("Review sync canceled");
-            }
-            if action == ReviewSyncAction::Push {
+            if let Some((pr, user, comments)) = push {
                 if context.snapshot["afterRevision"].as_str() != Some(pr.head_commit.as_str()) {
                     bail!("The provider head changed. Refresh and review the new revision before pushing. Drafts were kept.");
                 }
@@ -644,6 +807,7 @@ pub(crate) fn spawn(
                     reviewed: Some((&context, &canceled)),
                     selected: None,
                     replayed: Default::default(),
+                    publication: PublicationStatus::default(),
                 };
                 let outcome =
                     crate::push_review_comments_to_provider_with_ops(comments, &pr, &mut ops)?;
@@ -655,6 +819,18 @@ pub(crate) fn spawn(
                     outcome,
                 })
             } else {
+                let pr = context.provider_pr()?;
+                let user = provider_whoami(&pr)?;
+                if canceled.load(Ordering::Acquire) {
+                    bail!("Review sync canceled");
+                }
+                if action == ReviewSyncAction::Push {
+                    return Ok(ReviewSyncWorkerResult::PushReady {
+                        action,
+                        pr: Box::new(pr),
+                        user,
+                    });
+                }
                 let data = crate::fetch_provider_comments_for_pull(pr, user)?;
                 Ok(ReviewSyncWorkerResult::Pull {
                     action,
@@ -677,43 +853,65 @@ pub(crate) fn run_cli(
     let mut app = crate::review_app_for_target(config, args, Some(url), true)?;
     crate::print_review_notices(&mut app);
     let context = RemoteReviewContext::from_app(&app)?;
-    context.recover_receipts(&mut app)?;
-    let worker = spawn(action, context, app.review_comments_for_sync());
-    let result = worker
-        .rx
-        .recv()
-        .map_err(|_| anyhow!("Review sync worker stopped"))??;
-    let output = match result {
+    if action != ReviewSyncAction::Push {
+        context.recover_receipts(&mut app)?;
+    }
+    let worker = spawn(action, context.clone(), None);
+    let first = receive(&worker)?;
+    let result = match first {
+        ReviewSyncWorkerResult::PushReady { action, pr, user } => receive(
+            &crate::start_prepared_review_push(&mut app, action, *pr, user, Some(context))?,
+        )?,
+        result => result,
+    };
+    match result {
         ReviewSyncWorkerResult::Pull { data, .. } => {
             let pr = data.pr().clone();
             app.set_review_pull_request_target(Some(crate::review_pull_request_target(&pr)));
             crate::set_review_pr_target_metadata(&mut app, &pr);
             let stats = crate::apply_provider_comments_to_app(&mut app, *data)?;
-            serde_json::json!({"ok": true, "pulled": stats.pulled, "skipped": stats.skipped})
+            if json {
+                print_json(
+                    &app,
+                    serde_json::json!({"ok": true, "pulled": stats.pulled, "skipped": stats.skipped}),
+                )?;
+            } else {
+                println!("Pulled {} comments.", stats.pulled);
+            }
+            Ok(())
         }
         ReviewSyncWorkerResult::Push { outcome, .. } => {
             let stats = crate::apply_push_outcome_to_app(&mut app, outcome);
-            serde_json::json!({"ok": stats.warnings.is_empty(), "created": stats.created, "updated": stats.updated, "deleted": stats.deleted, "threadsUpdated": stats.threads_updated, "warnings": stats.warnings})
+            if json {
+                print_json(&app, stats.json())?;
+            } else {
+                println!(
+                    "Pushed {} created, {} updated and {} deleted comments; {} thread updates.",
+                    stats.created, stats.updated, stats.deleted, stats.threads_updated
+                );
+                for warning in &stats.warnings {
+                    eprintln!("Warning: {warning}");
+                }
+            }
+            stats.finish()
         }
-    };
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&crate::review_json_with_target(&app, output.clone()))?
-        );
-    } else if action == ReviewSyncAction::Pull {
-        println!("Pulled {} comments.", output["pulled"]);
-    } else {
-        println!(
-            "Pushed {} created, {} updated and {} deleted comments; {} thread updates.",
-            output["created"], output["updated"], output["deleted"], output["threadsUpdated"]
-        );
+        ReviewSyncWorkerResult::PushReady { .. } => {
+            unreachable!("push preparation starts a mutation worker")
+        }
     }
-    if output["ok"] == false {
-        bail!(
-            "Some changes could not be published. Drafts were kept: {}",
-            output["warnings"]
-        );
-    }
+}
+
+fn receive(worker: &ReviewSyncWorker) -> Result<ReviewSyncWorkerResult> {
+    worker
+        .rx
+        .recv()
+        .map_err(|_| anyhow!("Review sync worker stopped"))?
+}
+
+fn print_json(app: &App, output: Value) -> Result<()> {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&crate::review_json_with_target(app, output))?
+    );
     Ok(())
 }
